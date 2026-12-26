@@ -1,6 +1,6 @@
 //! Local PDF and image table extraction into schema-matched CSVs.
 //!
-//! `pdf_to_csv` (published on crates.io as `pdf-to-csv-table-extractor`, paired with the
+//! `pdf_table_extractor` (published on crates.io as `pdf-to-csv-table-extractor`, paired with the
 //! `pdf2csv-tables` CLI) extracts tables from digital PDFs, scanned PDFs, and raster images into
 //! schema-matched CSV files, ZIP archives, Markdown tables, JSON, and structured records — with no
 //! Python, Java, Ghostscript, Poppler, Tesseract, or C++ OpenCV dependency.
@@ -8,12 +8,12 @@
 //! # Quick Start
 //!
 //! ```no_run
-//! use pdf_to_csv::{
+//! use pdf_table_extractor::{
 //!     DeviceMode, ExtractionConfig, FormulaGuardMode, InputSource, LayoutMode,
 //!     NumberFormatMode, TextSourceMode, extract_tables,
 //! };
 //!
-//! fn main() -> pdf_to_csv::Result<()> {
+//! fn main() -> pdf_table_extractor::Result<()> {
 //!     let config = ExtractionConfig {
 //!         text_source: TextSourceMode::Auto,
 //!         layout: LayoutMode::Auto,
@@ -49,7 +49,7 @@
 //!
 //! Native shared libraries (`libpdfium` and `libonnxruntime`), ONNX layout/orientation models, and
 //! RapidOCR language packs download on demand over HTTPS with SHA-256 verification into
-//! `<data_dir>/pdf-to-csv/languages` (overridable via `PDF2CSV_LANG_DIR`). Set `PDF2CSV_OFFLINE=1`
+//! `<data_dir>/pdf-to-csv-table-extractor-rust/languages` (overridable via `PDF2CSV_LANG_DIR`). Set `PDF2CSV_OFFLINE=1`
 //! to forbid network access at runtime.
 
 pub mod cv_ops;

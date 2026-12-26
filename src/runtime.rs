@@ -388,7 +388,7 @@ pub(crate) fn expand_user_path(raw: &Path) -> PathBuf {
 ///
 /// Precedence: explicit non-empty `lang_dir` > `PDF2CSV_LANG_DIR` > `DOCRECAST_LANG_DIR` >
 /// XDG data directory (`$XDG_DATA_HOME` or platform data dir) +
-/// `pdf-to-csv/languages`.
+/// `pdf-to-csv-table-extractor-rust/languages`.
 pub fn resolve_languages_dir(lang_dir: Option<&Path>) -> PathBuf {
     if let Some(dir) = lang_dir
         && !dir.to_string_lossy().trim().is_empty()
@@ -414,7 +414,9 @@ pub fn resolve_languages_dir(lang_dir: Option<&Path>) -> PathBuf {
     } else {
         std::env::temp_dir()
     };
-    data_base.join("pdf-to-csv").join("languages")
+    data_base
+        .join("pdf-to-csv-table-extractor-rust")
+        .join("languages")
 }
 
 /// Return `<lang_dir>/runtime`, where cached PDFium and ONNX Runtime binaries live.
@@ -972,9 +974,12 @@ fn init_ort_from_existing_path(lib_path: &Path) -> Result<&'static ort::environm
             resolved_path.display()
         ))
     })?;
-    let env = builder.with_name("pdf-to-csv").build().map_err(|err| {
-        PdfToCsvError::Runtime(format!("failed initializing ONNX Runtime: {err}"))
-    })?;
+    let env = builder
+        .with_name("pdf-to-csv-table-extractor-rust")
+        .build()
+        .map_err(|err| {
+            PdfToCsvError::Runtime(format!("failed initializing ONNX Runtime: {err}"))
+        })?;
     let _ = ACTIVE_ORT_DYLIB_PATH.set(resolved_path);
     let _ = ORT_ENV.set(env);
     Ok(ORT_ENV

@@ -4,16 +4,18 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
-use pdf_to_csv::download::is_offline_mode;
-use pdf_to_csv::error::PdfToCsvError;
-use pdf_to_csv::models::{ExtractionConfig, PageImage, PageSourceMode, PdfMode, TextSourceMode};
-use pdf_to_csv::pdf_loader::{
+use pdf_table_extractor::download::is_offline_mode;
+use pdf_table_extractor::error::PdfToCsvError;
+use pdf_table_extractor::models::{
+    ExtractionConfig, PageImage, PageSourceMode, PdfMode, TextSourceMode,
+};
+use pdf_table_extractor::pdf_loader::{
     InputSource, OpenedInputPages, PdfPreflightInfo, PdfiumGuard, SUPPORTED_IMAGE_EXTENSIONS,
     bind_pdfium, extract_native_pdf_tokens, inspect_pdf_preflight, is_image_file,
     is_pdf_page_pure_digital, list_images_in_dir, load_input_pages, open_input_pages,
     open_input_pages_with_fast_path, parse_page_ranges, pdfium_render,
 };
-use pdf_to_csv::runtime::{RuntimeKind, get_runtime_status};
+use pdf_table_extractor::runtime::{RuntimeKind, get_runtime_status};
 
 fn pdfium_ready() -> bool {
     !is_offline_mode()
@@ -1283,7 +1285,7 @@ fn composite_stream_accounts_for_prior_pdf_pages_in_strip_budget() {
 
 #[test]
 fn real_pdfium_broken_tounicode_cmap_rejected_by_preflight_and_extraction() {
-    use pdf_to_csv::pdf_loader::{
+    use pdf_table_extractor::pdf_loader::{
         bind_pdfium, extract_native_pdf_tokens, inspect_pdf_bytes_preflight,
         is_pdf_page_pure_digital,
     };

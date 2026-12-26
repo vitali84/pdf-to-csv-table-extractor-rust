@@ -4,30 +4,34 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 use image::{Rgb, RgbImage};
-use pdf_to_csv::error::PdfToCsvError;
-use pdf_to_csv::hardware::{
+use pdf_table_extractor::error::PdfToCsvError;
+use pdf_table_extractor::hardware::{
     CPU_EP, CUDA_EP, MIGRAPHX_EP, ROCM_EP, ResolvedAccelerator, detect_available_cpus,
 };
-use pdf_to_csv::languages::{
+use pdf_table_extractor::languages::{
     RecPadMode, count_script_chars_for, get_languages_dir, resolve_ocr_language_by_name,
 };
-use pdf_to_csv::models::TextSourceMode;
-use pdf_to_csv::models::{DeviceMode, ExtractionConfig};
-use pdf_to_csv::ocr::bidi::{normalize_arabic_presentation_forms, shape_arabic_logical_to_visual};
-use pdf_to_csv::ocr::cls::{ClsConfig, postprocess_cls_logits, preprocess_cls_crop};
-use pdf_to_csv::ocr::det::{
+use pdf_table_extractor::models::TextSourceMode;
+use pdf_table_extractor::models::{DeviceMode, ExtractionConfig};
+use pdf_table_extractor::ocr::bidi::{
+    normalize_arabic_presentation_forms, shape_arabic_logical_to_visual,
+};
+use pdf_table_extractor::ocr::cls::{ClsConfig, postprocess_cls_logits, preprocess_cls_crop};
+use pdf_table_extractor::ocr::det::{
     DetConfig, LimitType, ScoreMode, box_score_fast, get_mini_boxes, order_points_clockwise,
     postprocess_det_map, preprocess_det_rgb, sort_det_boxes, unclip_polygon,
 };
-use pdf_to_csv::ocr::rec::{load_charset_from_file, load_charset_from_lines, preprocess_rec_batch};
-use pdf_to_csv::ocr::{
+use pdf_table_extractor::ocr::rec::{
+    load_charset_from_file, load_charset_from_lines, preprocess_rec_batch,
+};
+use pdf_table_extractor::ocr::{
     AutoLangOptions, AutoLangState, OcrDetQuad, OcrEngineOptions, OcrRecLine, RapidOcrEngine,
     assemble_ocr_tokens, clear_shared_ocr_cache, ctc_greedy_decode, get_shared_ocr_engine,
     get_shared_ocr_engine_for_workers, get_shared_ocr_engine_with_options, is_uk_be_ocr_context,
     reorder_rtl_visual_to_logical,
 };
-use pdf_to_csv::pdf_loader::{InputSource, open_input_pages};
-use pdf_to_csv::pipeline::extract_tables;
+use pdf_table_extractor::pdf_loader::{InputSource, open_input_pages};
+use pdf_table_extractor::pipeline::extract_tables;
 
 static CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -56,8 +60,8 @@ fn cached_rapidocr_dir() -> Option<PathBuf> {
     if !sample_path("foo_scanned.pdf").is_file() {
         return None;
     }
-    if pdf_to_csv::download::is_offline_mode()
-        && !pdf_to_csv::runtime::get_runtime_status(None)
+    if pdf_table_extractor::download::is_offline_mode()
+        && !pdf_table_extractor::runtime::get_runtime_status(None)
             .iter()
             .all(|s| s.installed)
     {
@@ -605,7 +609,7 @@ fn e2e_real_onnx_foo_scanned_en_auto_cls_hebrew_and_concurrency() {
             ((pfs_tok.y2 - pfs_tok.y1) as u32 + 8).min(page.image.height()),
         )
         .to_image();
-        let upside_down = pdf_to_csv::cv_ops::rotate_rgb_180(&crop_rect);
+        let upside_down = pdf_table_extractor::cv_ops::rotate_rgb_180(&crop_rect);
         let cls_engine = RapidOcrEngine::new_with_options(
             &resolved_en,
             &acc,
@@ -760,7 +764,8 @@ fn e2e_real_onnx_foo_scanned_en_auto_cls_hebrew_and_concurrency() {
     assert!(engine_a.recognize_crops(&[]).unwrap().is_empty());
     assert!(engine_a.crop_text_regions(&page.image, &[]).0.is_empty());
     assert!(matches!(
-        pdf_to_csv::ocr::TextDetector::new("/nonexistent/det.onnx", Some(&acc), false).unwrap_err(),
+        pdf_table_extractor::ocr::TextDetector::new("/nonexistent/det.onnx", Some(&acc), false)
+            .unwrap_err(),
         PdfToCsvError::Io(_)
     ));
 
@@ -990,7 +995,7 @@ fn auto_lang_use_cls_recovers_180_deg_through_signal_zero_and_non_v6_switch() {
         ((pfs_tok.y2 - pfs_tok.y1) as u32 + 8).min(page.image.height()),
     )
     .to_image();
-    let upside_down = pdf_to_csv::cv_ops::rotate_rgb_180(&crop_rect);
+    let upside_down = pdf_table_extractor::cv_ops::rotate_rgb_180(&crop_rect);
 
     // Control without CLS: Signal 0 switches to Hebrew SVTRv2, cannot decode upside-down crop.
     let no_cls_state = AutoLangState::new();
@@ -1050,7 +1055,7 @@ fn auto_lang_use_cls_recovers_180_deg_through_signal_zero_and_non_v6_switch() {
             .next()
             .unwrap()
             .unwrap();
-        let upside_ru_page = pdf_to_csv::cv_ops::rotate_rgb_180(&ru_page.image);
+        let upside_ru_page = pdf_table_extractor::cv_ops::rotate_rgb_180(&ru_page.image);
 
         // Control without CLS: rotated Cyrillic crops cannot be decoded upright on Page 1.
         let no_cls_ru = AutoLangState::new();
@@ -1221,10 +1226,10 @@ fn selective_page_ocr_homoglyphs_and_native_pdf_bypass() {
     );
 
     // Native PDF tokens bypass OCR homoglyph rewriting verbatim through full table extraction.
-    let pdfium_ready = !pdf_to_csv::download::is_offline_mode()
-        || pdf_to_csv::runtime::get_runtime_status(None)
+    let pdfium_ready = !pdf_table_extractor::download::is_offline_mode()
+        || pdf_table_extractor::runtime::get_runtime_status(None)
             .into_iter()
-            .any(|s| s.kind == pdf_to_csv::runtime::RuntimeKind::Pdfium && s.installed);
+            .any(|s| s.kind == pdf_table_extractor::runtime::RuntimeKind::Pdfium && s.installed);
     if !pdfium_ready {
         return;
     }
@@ -1312,17 +1317,19 @@ fn selective_page_ocr_homoglyphs_and_native_pdf_bypass() {
 fn recognizer_and_auto_lang_obey_mid_batch_cancel_check() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use pdf_to_csv::error::PdfToCsvError;
-    use pdf_to_csv::hardware::resolve_accelerator;
-    use pdf_to_csv::languages::resolve_ocr_language_by_name;
-    use pdf_to_csv::ocr::{AutoLangOptions, AutoLangState, get_shared_ocr_engine};
+    use pdf_table_extractor::error::PdfToCsvError;
+    use pdf_table_extractor::hardware::resolve_accelerator;
+    use pdf_table_extractor::languages::resolve_ocr_language_by_name;
+    use pdf_table_extractor::ocr::{AutoLangOptions, AutoLangState, get_shared_ocr_engine};
 
     let resolved_en = resolve_ocr_language_by_name(Some("en"), None).unwrap();
     let rapid = &resolved_en.model_root_dir;
-    let ort_ready = !pdf_to_csv::download::is_offline_mode()
-        || pdf_to_csv::runtime::get_runtime_status(None)
+    let ort_ready = !pdf_table_extractor::download::is_offline_mode()
+        || pdf_table_extractor::runtime::get_runtime_status(None)
             .into_iter()
-            .any(|s| s.kind == pdf_to_csv::runtime::RuntimeKind::OnnxRuntime && s.installed);
+            .any(|s| {
+                s.kind == pdf_table_extractor::runtime::RuntimeKind::OnnxRuntime && s.installed
+            });
     if !ort_ready
         || !rapid.join("PP-OCRv6_det_small.onnx").is_file()
         || !rapid.join("PP-OCRv6_rec_small.onnx").is_file()
@@ -1339,7 +1346,7 @@ fn recognizer_and_auto_lang_obey_mid_batch_cancel_check() {
         .map(|_| RgbImage::from_pixel(120, 32, image::Rgb([255, 255, 255])))
         .collect();
     let calls = AtomicUsize::new(0);
-    let cancel_after_first_batch = || -> pdf_to_csv::Result<()> {
+    let cancel_after_first_batch = || -> pdf_table_extractor::Result<()> {
         if calls.fetch_add(1, Ordering::SeqCst) >= 3 {
             return Err(PdfToCsvError::cancelled("aborted between rec batches"));
         }
@@ -1358,7 +1365,7 @@ fn recognizer_and_auto_lang_obey_mid_batch_cancel_check() {
     {
         let eng_he = get_shared_ocr_engine(&resolved_he, &acc).unwrap();
         let he_calls = AtomicUsize::new(0);
-        let cancel_he = || -> pdf_to_csv::Result<()> {
+        let cancel_he = || -> pdf_table_extractor::Result<()> {
             if he_calls.fetch_add(1, Ordering::SeqCst) >= 3 {
                 return Err(PdfToCsvError::cancelled(
                     "aborted between white-pad batches",
@@ -1376,7 +1383,7 @@ fn recognizer_and_auto_lang_obey_mid_batch_cancel_check() {
     // AutoLangState::resolve_crops_with_cancel propagates Cancelled immediately.
     let auto = AutoLangState::new();
     assert!(!auto.is_uncertain());
-    let immediate_cancel = || -> pdf_to_csv::Result<()> {
+    let immediate_cancel = || -> pdf_table_extractor::Result<()> {
         Err(PdfToCsvError::cancelled("immediate auto-lang cancel"))
     };
     let err_auto = auto

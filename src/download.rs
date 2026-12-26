@@ -249,9 +249,12 @@ fn user_lock_dir(abs_key: &Path) -> PathBuf {
     } else if let Some(sibling) = sibling_lock_dir(abs_key) {
         return sibling;
     } else {
-        return std::env::temp_dir().join(format!("pdf-to-csv-locks-{}", std::process::id()));
+        return std::env::temp_dir().join(format!(
+            "pdf-to-csv-table-extractor-rust-locks-{}",
+            std::process::id()
+        ));
     };
-    base.join("pdf-to-csv").join("locks")
+    base.join("pdf-to-csv-table-extractor-rust").join("locks")
 }
 
 fn ensure_private_lock_dir(lock_dir: &Path) -> Result<()> {

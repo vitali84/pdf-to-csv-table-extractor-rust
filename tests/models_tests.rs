@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 use std::fs;
 
 use image::RgbImage;
-use pdf_to_csv::error::{PdfToCsvError, Result};
-use pdf_to_csv::models::{
+use pdf_table_extractor::error::{PdfToCsvError, Result};
+use pdf_table_extractor::models::{
     BoundingBox, ColumnType, DebugImageFormat, DeviceMode, ExtractedTable, ExtractionConfig,
     ExtractionResult, FormulaGuardMode, LayoutMode, MatchReason, MergeMode, NumberFormatMode,
     OcrToken, PageImage, PageSourceMode, PdfMode, TableGroup, TableSchema, TableSourceRef,

@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use image::{GrayImage, Luma, Rgb, RgbImage};
-use pdf_to_csv::cv_ops::{rgb_to_gray, warp_affine_rgb};
-use pdf_to_csv::models::{ExtractionConfig, OcrToken, PageImage, PageSourceMode};
-use pdf_to_csv::preprocess::{
+use pdf_table_extractor::cv_ops::{rgb_to_gray, warp_affine_rgb};
+use pdf_table_extractor::models::{ExtractionConfig, OcrToken, PageImage, PageSourceMode};
+use pdf_table_extractor::preprocess::{
     clean_cell_text, clean_cell_text_with_options, denoise_image, deskew_image,
     estimate_skew_angle, normalize_ocr_homoglyphs, normalize_ocr_homoglyphs_with_options,
     preprocess_page,
@@ -229,7 +229,7 @@ fn denoise_and_preprocess_page_manage_dimensions_gray_cache_and_native_passthrou
     let pre_gray = GrayImage::from_pixel(80, 60, Luma([255]));
     let loader_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let loader_calls_clone = Arc::clone(&loader_calls);
-    let loader: pdf_to_csv::models::FullRgbLoader = Arc::new(move || {
+    let loader: pdf_table_extractor::models::FullRgbLoader = Arc::new(move || {
         loader_calls_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(RgbImage::from_pixel(100, 75, Rgb([255, 255, 255])))
     });

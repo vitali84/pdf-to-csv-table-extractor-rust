@@ -7,28 +7,28 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use comfy_table::{Cell, CellAlignment, Color, Table, presets::UTF8_FULL_CONDENSED};
 use indicatif::{ProgressBar, ProgressStyle};
-use pdf_to_csv::download::is_offline_mode;
-use pdf_to_csv::error::PdfToCsvError;
-use pdf_to_csv::exporter::{ResultExportOptions, safe_export_stem};
-use pdf_to_csv::extract_tables_with_progress_and_stem;
-use pdf_to_csv::hardware::{
+use pdf_table_extractor::download::is_offline_mode;
+use pdf_table_extractor::error::PdfToCsvError;
+use pdf_table_extractor::exporter::{ResultExportOptions, safe_export_stem};
+use pdf_table_extractor::extract_tables_with_progress_and_stem;
+use pdf_table_extractor::hardware::{
     CPU_EP, CUDA_EP, MIGRAPHX_EP, ROCM_EP, gpu_install_hints, probe_hardware,
     resolve_accelerator_with_report,
 };
-use pdf_to_csv::languages::{
+use pdf_table_extractor::languages::{
     CustomLanguageOptions, LanguageSource, RecPadMode, add_custom_language_with_options,
     get_languages_dir, install_language, list_languages, remove_language_with_warnings,
 };
-use pdf_to_csv::layout_onnx::{
+use pdf_table_extractor::layout_onnx::{
     LayoutModelStatus, LayoutVariant, get_layout_dir, get_layout_status, install_layout_models,
     remove_layout_models, resolve_layout_model_key,
 };
-use pdf_to_csv::models::{
+use pdf_table_extractor::models::{
     DebugImageFormat, DeviceMode, ExtractionConfig, FormulaGuardMode, LayoutMode, MergeMode,
     NumberFormatMode, PdfMode, TextSourceMode, VALID_CSV_DELIMITERS,
 };
-use pdf_to_csv::pdf_loader::{InputSource, is_image_file};
-use pdf_to_csv::runtime::{
+use pdf_table_extractor::pdf_loader::{InputSource, is_image_file};
+use pdf_table_extractor::runtime::{
     OrtRuntimeVariant, RuntimeKind, RuntimeStatus, get_runtime_dir, get_runtime_status,
     install_runtimes, remove_runtimes,
 };

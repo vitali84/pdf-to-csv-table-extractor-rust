@@ -14,7 +14,7 @@ cd pdf-to-csv-table-extractor-rust
 cargo build --release
 ```
 
-To pre-populate the local standalone cache (`<data_dir>/pdf-to-csv/languages`) for full E2E tests and benchmarks:
+To pre-populate the local standalone cache (`<data_dir>/pdf-to-csv-table-extractor-rust/languages`) for full E2E tests and benchmarks:
 
 ```bash
 cargo run --release --bin pdf2csv-tables -- runtime install --variant cpu
@@ -52,7 +52,7 @@ cargo bench --bench benchmark -- --text-source ocr --json benchmarks/results.jso
 
 ## Repository Layout
 
-- `src/` — Core Rust library (`pdf_to_csv`) and CLI (`pdf2csv-tables`):
+- `src/` — Core Rust library (`pdf_table_extractor`) and CLI (`pdf2csv-tables`):
   - `pipeline.rs` — Streaming parallel extraction orchestrator, layout gating, and per-ROI fallback.
   - `pdf_loader.rs` — Dynamic PDFium wrapper, CMap validation, and raster image/strip loading.
   - `cv_ops/` & `cv_tables/` — Pure-Rust computer vision ops, bordered/borderless grid detection, and cell token mapping.

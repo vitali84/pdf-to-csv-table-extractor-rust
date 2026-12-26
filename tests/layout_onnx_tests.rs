@@ -5,13 +5,13 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 use image::{Rgb, RgbImage};
-use pdf_to_csv::cv_ops::{rotate_rgb_90_ccw, rotate_rgb_90_cw, rotate_rgb_180};
-use pdf_to_csv::error::PdfToCsvError;
-use pdf_to_csv::hardware::{
+use pdf_table_extractor::cv_ops::{rotate_rgb_90_ccw, rotate_rgb_90_cw, rotate_rgb_180};
+use pdf_table_extractor::error::PdfToCsvError;
+use pdf_table_extractor::hardware::{
     COREML_EP, CPU_EP, CUDA_EP, DIRECTML_EP, MIGRAPHX_EP, ROCM_EP, ResolvedAccelerator,
     compute_ort_intra_threads, detect_available_cpus,
 };
-use pdf_to_csv::layout_onnx::{
+use pdf_table_extractor::layout_onnx::{
     DEFAULT_LAYOUT_BASE_URL, LAYOUT_LABELS, LayoutDetector, LayoutModelKey, LayoutRegion,
     LayoutVariant, ORI_CONFIDENCE_THRESHOLD, OrientationClassifier, OrientationPrediction,
     PageLayoutResult, clear_shared_layout_cache, ensure_layout_model_with_offline, get_layout_dir,
@@ -22,9 +22,9 @@ use pdf_to_csv::layout_onnx::{
     postprocess_orientation_probs, preprocess_layout_rgb, preprocess_orientation_rgb,
     remove_layout_models, resolve_layout_model_key,
 };
-use pdf_to_csv::models::{DeviceMode, ExtractionConfig};
-use pdf_to_csv::pdf_loader::{InputSource, open_input_pages};
-use pdf_to_csv::runtime::get_runtime_status;
+use pdf_table_extractor::models::{DeviceMode, ExtractionConfig};
+use pdf_table_extractor::pdf_loader::{InputSource, open_input_pages};
+use pdf_table_extractor::runtime::get_runtime_status;
 
 fn models_and_runtime_ready() -> bool {
     if !sample_path("warn_report.pdf").is_file() {

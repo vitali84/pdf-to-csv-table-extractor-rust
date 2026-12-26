@@ -102,7 +102,7 @@ fn registered_packs_lock() -> &'static RwLock<Vec<LanguagePack>> {
 /// Return the root directory where language packs and RapidOCR ONNX models are stored.
 ///
 /// Honors explicit `lang_dir`, then `PDF2CSV_LANG_DIR`, then
-/// `<data_dir>/pdf-to-csv/languages`.
+/// `<data_dir>/pdf-to-csv-table-extractor-rust/languages`.
 pub fn get_languages_dir(lang_dir: Option<&Path>) -> PathBuf {
     resolve_languages_dir(lang_dir)
 }

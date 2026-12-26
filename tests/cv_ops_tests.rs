@@ -1,5 +1,5 @@
 use image::{GrayImage, Luma, Rgb, RgbImage};
-use pdf_to_csv::cv_ops::{
+use pdf_table_extractor::cv_ops::{
     ComponentStats, ContourBorder, KernelShape, LineSegment, ResizeFilter, RotatedRect,
     adaptive_threshold_mean_inv, approx_poly_dp, arc_length, bilateral_filter,
     bilateral_filter_rgb, bounding_rect, canny, connected_components_with_stats, contour_area,

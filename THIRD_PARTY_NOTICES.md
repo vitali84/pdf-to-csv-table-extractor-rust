@@ -1,6 +1,6 @@
 # Third-Party Notices and Licenses
 
-`pdf-to-csv-table-extractor` (`pdf_to_csv` library and `pdf2csv-tables` CLI) source code is licensed under the MIT License (see [`LICENSE`](./LICENSE)). The crate relies on the third-party Rust crates and optional on-demand native runtime and pre-trained ONNX model artifacts listed below.
+`pdf-to-csv-table-extractor` (`pdf_table_extractor` library and `pdf2csv-tables` CLI) source code is licensed under the MIT License (see [`LICENSE`](./LICENSE)). The crate relies on the third-party Rust crates and optional on-demand native runtime and pre-trained ONNX model artifacts listed below.
 
 ---
 

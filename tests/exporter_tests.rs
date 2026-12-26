@@ -26,13 +26,13 @@ impl Drop for CwdGuard {
     }
 }
 
-use pdf_to_csv::error::{PdfToCsvError, Result};
-use pdf_to_csv::exporter::{
+use pdf_table_extractor::error::{PdfToCsvError, Result};
+use pdf_table_extractor::exporter::{
     CsvExportOptions, ResultExportOptions, build_manifest, compute_result_quality, export_result,
     export_result_zip, export_result_zip_bytes, normalize_european_number, render_group_csv_text,
     sanitize_csv_cell, write_group_csv,
 };
-use pdf_to_csv::models::{
+use pdf_table_extractor::models::{
     BoundingBox, ColumnType, DeviceMode, ExtractedTable, ExtractionResult, FormulaGuardMode,
     MatchReason, NumberFormatMode, TableGroup, TableSchema, TableSourceRef,
 };

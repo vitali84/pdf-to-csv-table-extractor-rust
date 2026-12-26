@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use clap::{Parser, ValueEnum};
 use comfy_table::{Cell, CellAlignment, Table, presets::UTF8_FULL_CONDENSED};
-use pdf_to_csv::{
+use pdf_table_extractor::{
     DeviceMode, ExtractionConfig, InputSource, LayoutMode, PdfMode, TextSourceMode,
     clear_shared_layout_cache, clear_shared_ocr_cache, detect_available_cpus, extract_tables,
     resolve_accelerator, write_bytes_atomic,

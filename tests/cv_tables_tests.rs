@@ -1,17 +1,17 @@
 use std::path::PathBuf;
 
 use image::{GrayImage, Luma, Rgb, RgbImage};
-use pdf_to_csv::cv_ops::{rgb_to_gray, warp_affine_rgb};
-use pdf_to_csv::cv_tables::{
+use pdf_table_extractor::cv_ops::{rgb_to_gray, warp_affine_rgb};
+use pdf_table_extractor::cv_tables::{
     DetectedGrid, MapTableOptions, build_roi_scoped_table_grid, detect_bordered_tables,
     detect_borderless_tables, filter_bordered_grids_by_layout,
     has_suspicious_digital_bordered_grid, is_valid_roi_bordered_grid, map_tokens_to_table,
     map_tokens_to_table_with_options,
 };
-use pdf_to_csv::download::is_offline_mode;
-use pdf_to_csv::models::{ExtractionConfig, OcrToken, PageImage, PageSourceMode};
-use pdf_to_csv::pdf_loader::{InputSource, load_input_pages};
-use pdf_to_csv::runtime::{RuntimeKind, get_runtime_status};
+use pdf_table_extractor::download::is_offline_mode;
+use pdf_table_extractor::models::{ExtractionConfig, OcrToken, PageImage, PageSourceMode};
+use pdf_table_extractor::pdf_loader::{InputSource, load_input_pages};
+use pdf_table_extractor::runtime::{RuntimeKind, get_runtime_status};
 
 fn pdfium_ready() -> bool {
     if !sample_path("warn_report.pdf").is_file() {
@@ -1392,7 +1392,7 @@ fn borderless_4col_wide_text_subrows_and_quality_metrics() {
 
 #[test]
 fn build_roi_scoped_table_grid_compensates_inflated_native_loose_heights() {
-    use pdf_to_csv::cv_tables::build_roi_scoped_table_grid_with_options;
+    use pdf_table_extractor::cv_tables::build_roi_scoped_table_grid_with_options;
 
     let page = blank_page(1200, 1000);
     let gray = image::GrayImage::from_pixel(1200, 1000, image::Luma([255]));

@@ -3,10 +3,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use image::{ImageFormat, Rgb, RgbImage};
-use pdf_to_csv::debug_viz::{
+use pdf_table_extractor::debug_viz::{
     render_debug_overlay, render_debug_overlay_with_groups, save_debug_overlays,
 };
-use pdf_to_csv::models::{
+use pdf_table_extractor::models::{
     BoundingBox, ColumnType, DebugImageFormat, ExtractedTable, ExtractionResult, MatchReason,
     TableGroup, TableSchema, TableSourceRef,
 };

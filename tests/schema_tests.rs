@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 
-use pdf_to_csv::models::{
+use pdf_table_extractor::models::{
     BoundingBox, ColumnType, ExtractedTable, ExtractionConfig, MatchReason, MergeMode, TableSchema,
 };
-use pdf_to_csv::schema::{
+use pdf_table_extractor::schema::{
     IncrementalTableGrouper, classify_cell, column_x_iou, detect_header, flatten_stacked_headers,
     group_tables, headers_match, infer_column_types, make_table_slug, normalize_header_text,
     normalize_table_grid, relative_column_x_iou, score_header, strip_title_banner_rows,

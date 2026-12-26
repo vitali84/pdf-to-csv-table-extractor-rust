@@ -2,14 +2,16 @@ use std::path::{Path, PathBuf};
 
 use image::codecs::png::PngEncoder;
 use image::{ImageEncoder, Rgb, RgbImage};
-use pdf_to_csv::exporter::CsvExportOptions;
-use pdf_to_csv::languages::get_languages_dir;
-use pdf_to_csv::models::{DeviceMode, ExtractionConfig, LayoutMode, MergeMode, TextSourceMode};
-use pdf_to_csv::pdf_loader::pdfium_render::prelude::{
+use pdf_table_extractor::exporter::CsvExportOptions;
+use pdf_table_extractor::languages::get_languages_dir;
+use pdf_table_extractor::models::{
+    DeviceMode, ExtractionConfig, LayoutMode, MergeMode, TextSourceMode,
+};
+use pdf_table_extractor::pdf_loader::pdfium_render::prelude::{
     PdfPageObjectsCommon, PdfPagePaperSize, PdfPageTextObject, PdfPoints, PdfRenderConfig,
 };
-use pdf_to_csv::pdf_loader::{InputSource, bind_pdfium};
-use pdf_to_csv::{extract_pdf_tables, extract_tables};
+use pdf_table_extractor::pdf_loader::{InputSource, bind_pdfium};
+use pdf_table_extractor::{extract_pdf_tables, extract_tables};
 use serde_json::Value;
 
 fn samples_dir() -> PathBuf {
@@ -44,7 +46,7 @@ fn models_and_runtime_ready() -> bool {
         && rapid.join("PP-OCRv6_rec_small.onnx").is_file()
         && layout.join("pp_lcnet_doc_ori.onnx").is_file()
         && layout.join("docling_layout_egret_medium.onnx").is_file()
-        && pdf_to_csv::runtime::get_runtime_status(None)
+        && pdf_table_extractor::runtime::get_runtime_status(None)
             .iter()
             .all(|s| s.installed)
 }

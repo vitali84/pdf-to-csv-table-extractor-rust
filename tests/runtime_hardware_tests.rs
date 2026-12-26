@@ -4,17 +4,17 @@ use std::path::Path;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use pdf_to_csv::download::{
+use pdf_table_extractor::download::{
     download_verified_https_file, is_offline_mode, sha256_file, verify_and_persist_stream,
 };
-use pdf_to_csv::error::PdfToCsvError;
-use pdf_to_csv::hardware::{
+use pdf_table_extractor::error::PdfToCsvError;
+use pdf_table_extractor::hardware::{
     COREML_EP, CPU_EP, CUDA_EP, DIRECTML_EP, HardwareReport, MIGRAPHX_EP, ROCM_EP,
     compute_ort_intra_threads, detect_available_cpus, gpu_install_hints, probe_hardware,
     resolve_accelerator, resolve_accelerator_with_offline, resolve_accelerator_with_report,
 };
-use pdf_to_csv::models::DeviceMode;
-use pdf_to_csv::runtime::{
+use pdf_table_extractor::models::DeviceMode;
+use pdf_table_extractor::runtime::{
     OrtRuntimeVariant, RuntimeKind, active_ort_dylib_path, ensure_ort_library,
     ensure_pdfium_library, extract_runtime_members_from_archive, get_runtime_status, init_ort_once,
     remove_runtimes, resolve_languages_dir,
@@ -313,7 +313,9 @@ fn runtime_status_detects_corruption_and_remove_cleans_cache() {
             .is_none_or(|s| s.trim().is_empty())
     {
         let default_dir = resolve_languages_dir(None);
-        assert!(default_dir.ends_with(Path::new("pdf-to-csv").join("languages")));
+        assert!(
+            default_dir.ends_with(Path::new("pdf-to-csv-table-extractor-rust").join("languages"))
+        );
     }
 
     let initial = get_runtime_status(Some(tmp.path()));
@@ -550,12 +552,12 @@ fn live_runtime_download_verify_and_ort_init_smoke() {
 fn ort_bridge_returns_same_static_environment_or_offline_blocked() {
     let tmp = tempfile::tempdir().unwrap();
     let assert_consistent = |lang_dir: Option<&Path>| {
-        let first = pdf_to_csv::runtime::__ensure_ort_environment(
+        let first = pdf_table_extractor::runtime::__ensure_ort_environment(
             lang_dir,
             OrtRuntimeVariant::Cpu,
             Some(true),
         );
-        let second = pdf_to_csv::runtime::__ensure_ort_environment(
+        let second = pdf_table_extractor::runtime::__ensure_ort_environment(
             lang_dir,
             OrtRuntimeVariant::Cpu,
             Some(true),

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use image::{Rgb, RgbImage};
-use pdf_to_csv::languages::get_languages_dir;
+use pdf_table_extractor::languages::get_languages_dir;
 
 fn cli_bin() -> &'static str {
     env!("CARGO_BIN_EXE_pdf2csv-tables")

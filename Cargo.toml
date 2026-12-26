@@ -27,7 +27,7 @@ exclude = [
 ]
 
 [lib]
-name = "pdf_to_csv"
+name = "pdf_table_extractor"
 path = "src/lib.rs"
 
 [[bin]]

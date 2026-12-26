@@ -4,8 +4,8 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Mutex;
 
-use pdf_to_csv::error::PdfToCsvError;
-use pdf_to_csv::languages::{
+use pdf_table_extractor::error::PdfToCsvError;
+use pdf_table_extractor::languages::{
     AUTO_PROBE_CORE_SCRIPTS, AUTO_PROBE_EXTRA_SCRIPTS, CustomLanguageOptions, LanguagePack,
     LanguageSource, LanguageSpec, MAX_PACK_ZIP_FILES, MAX_PACK_ZIP_UNCOMPRESSED_BYTES, RecPadMode,
     add_custom_language, add_custom_language_with_options, canonical_detected_lang_code,
@@ -343,7 +343,9 @@ fn get_languages_dir_respects_explicit_and_default_path() {
             .is_none_or(|s| s.trim().is_empty())
     {
         let default_dir = get_languages_dir(None);
-        assert!(default_dir.ends_with(Path::new("pdf-to-csv").join("languages")));
+        assert!(
+            default_dir.ends_with(Path::new("pdf-to-csv-table-extractor-rust").join("languages"))
+        );
     }
 }
 

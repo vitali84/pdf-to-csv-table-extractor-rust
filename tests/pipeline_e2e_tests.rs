@@ -4,19 +4,19 @@ use std::sync::{Arc, Mutex};
 
 use image::codecs::png::PngEncoder;
 use image::{DynamicImage, GenericImageView, ImageEncoder, ImageReader, Rgb, RgbImage};
-use pdf_to_csv::cv_ops::{rotate_rgb_90_ccw, rotate_rgb_90_cw, rotate_rgb_180};
-use pdf_to_csv::error::PdfToCsvError;
-use pdf_to_csv::exporter::{CsvExportOptions, compute_result_quality};
-use pdf_to_csv::languages::get_languages_dir;
-use pdf_to_csv::models::{
+use pdf_table_extractor::cv_ops::{rotate_rgb_90_ccw, rotate_rgb_90_cw, rotate_rgb_180};
+use pdf_table_extractor::error::PdfToCsvError;
+use pdf_table_extractor::exporter::{CsvExportOptions, compute_result_quality};
+use pdf_table_extractor::languages::get_languages_dir;
+use pdf_table_extractor::models::{
     DebugImageFormat, DeviceMode, ExtractionConfig, LayoutMode, MatchReason, MergeMode,
     NumberFormatMode, TableGroup, TextSourceMode,
 };
-use pdf_to_csv::pdf_loader::pdfium_render::prelude::{
+use pdf_table_extractor::pdf_loader::pdfium_render::prelude::{
     PdfPageImageObject, PdfPageObjectsCommon, PdfPagePaperSize, PdfPageTextObject, PdfPoints,
 };
-use pdf_to_csv::pdf_loader::{InputSource, PdfiumGuard, bind_pdfium, open_input_pages};
-use pdf_to_csv::{extract_pdf_tables, extract_tables, extract_tables_with_progress};
+use pdf_table_extractor::pdf_loader::{InputSource, PdfiumGuard, bind_pdfium, open_input_pages};
+use pdf_table_extractor::{extract_pdf_tables, extract_tables, extract_tables_with_progress};
 
 fn sample_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -40,7 +40,7 @@ fn models_and_runtime_ready() -> bool {
         && rapid.join("PP-OCRv6_rec_small.onnx").is_file()
         && layout.join("pp_lcnet_doc_ori.onnx").is_file()
         && layout.join("docling_layout_egret_medium.onnx").is_file()
-        && pdf_to_csv::runtime::get_runtime_status(None)
+        && pdf_table_extractor::runtime::get_runtime_status(None)
             .iter()
             .all(|s| s.installed)
 }
@@ -1474,7 +1474,7 @@ fn scan_ru_extracts_clean_cyrillic_summa_header() {
         .join("scanned_languages")
         .join("scan_ru.pdf");
     let resolved_ru =
-        pdf_to_csv::languages::resolve_ocr_language_by_name(Some("ru"), None).unwrap();
+        pdf_table_extractor::languages::resolve_ocr_language_by_name(Some("ru"), None).unwrap();
     if !ru_pdf.is_file() || !resolved_ru.model_path.as_ref().is_some_and(|p| p.is_file()) {
         return;
     }
@@ -1528,13 +1528,13 @@ fn extract_tables_with_cancel_aborts_mid_page_on_real_fixture() {
 
     // Abort on the 3rd cooperative checkpoint (mid-page, after extraction starts).
     let hits = AtomicUsize::new(0);
-    let cancel_cb = || -> pdf_to_csv::Result<()> {
+    let cancel_cb = || -> pdf_table_extractor::Result<()> {
         if hits.fetch_add(1, Ordering::SeqCst) >= 3 {
             return Err(PdfToCsvError::cancelled("mid-page abort"));
         }
         Ok(())
     };
-    let err = pdf_to_csv::extract_tables_with_cancel(
+    let err = pdf_table_extractor::extract_tables_with_cancel(
         InputSource::Path(scan_pdf),
         &ExtractionConfig {
             device: DeviceMode::Cpu,
@@ -1592,7 +1592,7 @@ fn auto_lang_uncertain_flagged_on_unreadable_scan_without_packs_and_false_on_cle
     if !scan_ar.is_file() {
         return;
     }
-    let real_lang_dir = pdf_to_csv::languages::get_languages_dir(None);
+    let real_lang_dir = pdf_table_extractor::languages::get_languages_dir(None);
     let iso_dir = tempfile::tempdir().unwrap();
     let iso_rapid = iso_dir.path().join("rapidocr");
     let iso_layout = iso_dir.path().join("layout");
