@@ -1,0 +1,29 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+
+# Generated test & benchmark outputs
+output/
+debug_out/
+benchmarks/results.json
+*.tmp
+*.crate
+
+# Editor & OS files
+.idea/
+.vscode/
+.github/modernize/
+*.iml
+.DS_Store
+
+# Planning & agent workspace artifacts
+.superpowers/
+docs/superpowers/
+docs/plans/
+docs/specs/
+plans/
+.claude/
+.cursor/
+.gemini/
+CLAUDE.md
+AGENTS.md

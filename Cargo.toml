@@ -1,0 +1,86 @@
+[package]
+name = "pdf-to-csv-table-extractor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+authors = ["Vitali Mogilevsky"]
+description = "Local PDF and image table extraction into schema-matched CSVs with PDFium, ONNX visual layout, and multi-script RapidOCR"
+readme = "README.md"
+repository = "https://github.com/vitali84/pdf-to-csv-rust"
+documentation = "https://docs.rs/pdf-to-csv-table-extractor"
+keywords = ["pdf", "csv", "table-extraction", "ocr", "onnx"]
+categories = [
+    "command-line-utilities",
+    "computer-vision",
+    "multimedia::images",
+    "parsing",
+    "text-processing",
+]
+exclude = [
+    ".github/*",
+    "samples/*",
+    "tests/fixtures/*",
+    "tests/expected/*",
+    "benchmarks/*",
+    "docker/*",
+]
+
+[lib]
+name = "pdf_to_csv"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pdf2csv-tables"
+path = "src/main.rs"
+
+[[bench]]
+name = "benchmark"
+harness = false
+
+[features]
+default = ["cuda", "migraphx", "rocm"]
+cuda = ["ort/cuda"]
+migraphx = ["ort/migraphx"]
+rocm = ["ort/rocm"]
+coreml = ["ort/coreml"]
+directml = ["ort/directml"]
+ort-bridge = []
+
+[dependencies]
+alphanumeric-sort = "1.5"
+arabic_reshaper = "0.4"
+cavalier_contours = "0.9"
+clap = { version = "4.6", features = ["derive", "env"] }
+comfy-table = "8.0"
+csv = "1"
+etcetera = "0.11"
+fast_image_resize = "6.2"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+geo = { version = "0.34", default-features = false }
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "tiff", "bmp"] }
+imageproc = { version = "0.27", default-features = false, features = ["rayon"] }
+indicatif = "0.18"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "ndarray", "tls-rustls-no-provider"] }
+pdfium-render = { version = "0.9", default-features = false, features = ["pdfium_7881", "image_latest", "thread_safe"] }
+rand = { version = "0.10", default-features = false, features = ["std_rng"] }
+rapidfuzz = "0.5"
+rayon = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tar = "0.4"
+tempfile = "3"
+thiserror = "2"
+tiff = "0.11"
+unicode-bidi = "0.3"
+unicode-general-category = "1.1"
+unicode-normalization = "0.1"
+unicode-script = "0.5"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
+
+[package.metadata.docs.rs]
+all-features = true

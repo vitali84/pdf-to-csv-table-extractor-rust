@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-deny:
+    name: Format, Clippy, Docs & Deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (default features)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy (CPU-only, no default features)
+        run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+      - name: Clippy (all features)
+        run: cargo clippy --locked --all-features --all-targets -- -D warnings
+      - name: Check rustdoc warnings (all features, matching docs.rs)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --all-features --no-deps --bins --lib
+      - name: Audit dependencies with cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+
+  msrv:
+    name: MSRV Check (Rust 1.92)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Check compilation on MSRV 1.92
+        run: cargo check --locked --all-targets
+
+  test-offline:
+    name: Offline Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy cross-platform warning check
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Run offline unit, doc, and integration tests
+        shell: bash
+        env:
+          PDF2CSV_OFFLINE: "1"
+        run: |
+          ISOLATED_DIR="${RUNNER_TEMP}/pdf2csv-offline-cache"
+          mkdir -p "${ISOLATED_DIR}"
+          export PDF2CSV_LANG_DIR="${ISOLATED_DIR}"
+          cargo test --locked --lib
+          cargo test --locked --doc
+          cargo test --locked \
+            --test cli_tests \
+            --test cv_ops_tests \
+            --test cv_tables_tests \
+            --test debug_viz_tests \
+            --test exporter_tests \
+            --test languages_tests \
+            --test layout_onnx_tests \
+            --test models_tests \
+            --test ocr_tests \
+            --test pdf_loader_tests \
+            --test preprocess_tests \
+            --test runtime_hardware_tests \
+            --test schema_tests
+
+  package-check:
+    name: crates.io Package & Unpacked Tarball Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Inspect crate package contents and publish dry-run
+        run: |
+          cargo package --locked --list
+          cargo publish --dry-run --locked
+      - name: Verify tests pass from unpacked .crate tarball
+        shell: bash
+        env:
+          PDF2CSV_OFFLINE: "1"
+        run: |
+          cargo package --locked
+          UNPACK_DIR="${RUNNER_TEMP}/unpacked-crate"
+          rm -rf "${UNPACK_DIR}" && mkdir -p "${UNPACK_DIR}"
+          tar -xzf target/package/pdf-to-csv-table-extractor-*.crate -C "${UNPACK_DIR}"
+          CRATE_DIR="$(find "${UNPACK_DIR}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          export PDF2CSV_LANG_DIR="${RUNNER_TEMP}/unpacked-offline-cache"
+          mkdir -p "${PDF2CSV_LANG_DIR}"
+          (cd "${CRATE_DIR}" && cargo test --locked)
