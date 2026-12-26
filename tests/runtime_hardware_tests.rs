@@ -502,6 +502,19 @@ fn hardware_routing_covers_cuda_rocm_coreml_directml_and_strict_bounds() {
     let hints = gpu_install_hints();
     assert!(hints["cuda"].contains("cuda"));
     assert!(hints["rocm"].contains("migraphx"));
+    assert!(hints["coreml"].contains("coreml"));
+    assert!(hints["directml"].contains("directml"));
+
+    // CoreML & DirectML unavailable errors include actionable hints and fail strictly.
+    let strict_coreml =
+        resolve_accelerator_with_report(DeviceMode::CoreMl, 0, true, &cpu_only).unwrap_err();
+    assert!(matches!(strict_coreml, PdfToCsvError::Runtime(_)));
+    assert!(strict_coreml.to_string().contains("--features coreml"));
+
+    let strict_dml =
+        resolve_accelerator_with_report(DeviceMode::DirectMl, 0, true, &cpu_only).unwrap_err();
+    assert!(matches!(strict_dml, PdfToCsvError::Runtime(_)));
+    assert!(strict_dml.to_string().contains("--features directml"));
 }
 
 #[test]

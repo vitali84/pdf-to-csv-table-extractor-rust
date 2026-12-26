@@ -1,3 +1,5 @@
+//! OCR language catalog, script detection, language pack management, and custom model registration.
+
 pub mod catalog;
 pub mod custom_packs;
 pub mod script_detect;

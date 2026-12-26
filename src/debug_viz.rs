@@ -1,3 +1,5 @@
+//! Diagnostic page overlay rendering highlighting detected table groups and cell grids.
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};

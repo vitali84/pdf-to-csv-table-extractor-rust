@@ -1,3 +1,5 @@
+//! Dynamic native runtime (`libpdfium` and `libonnxruntime`) download, SHA-256 verification, caching, and initialization.
+
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::fmt;
@@ -1007,6 +1009,9 @@ pub(crate) fn ensure_ort_environment(
 }
 
 /// Initialize the process-global ONNX Runtime dynamic library and environment once.
+///
+/// ONNX Runtime is initialized once per process; once loaded, subsequent calls (even with a
+/// different [`OrtRuntimeVariant`] or `lang_dir`) are idempotent no-ops and return `Ok(())`.
 pub fn init_ort_once(lang_dir: Option<&Path>, variant: OrtRuntimeVariant) -> Result<()> {
     ensure_ort_environment(lang_dir, variant)?;
     Ok(())
@@ -1075,7 +1080,14 @@ fn query_loaded_ort_providers() -> Vec<String> {
         unsafe { (api.ReleaseStatus)(status.0) };
         return Vec::new();
     }
-    if providers.is_null() || count <= 0 {
+    if providers.is_null() {
+        return Vec::new();
+    }
+    if count <= 0 {
+        let release_status = unsafe { (api.ReleaseAvailableProviders)(providers, count) };
+        if !release_status.0.is_null() {
+            unsafe { (api.ReleaseStatus)(release_status.0) };
+        }
         return Vec::new();
     }
     let mut out = Vec::with_capacity(count as usize);

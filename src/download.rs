@@ -1,3 +1,5 @@
+//! Verified HTTPS asset downloader with SHA-256 checking, byte caps, atomic writes, and file locking.
+
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Write};

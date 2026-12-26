@@ -141,7 +141,7 @@ fn main() -> pdf_table_extractor::Result<()> {
 ## Key Capabilities
 
 - **Zero-ML digital fast path (`--layout auto`):** Clean pure-digital bordered PDF pages read word boxes directly via PDFium at 200 DPI grayscale with `0` visual layout evaluations. Scans, images, hybrid/stamped pages, borderless/booktabs tables, and broken `/ToUnicode` font maps route automatically through ONNX orientation, `docling-layout-egret-medium` visual layout gating (vetoing embedded photos, charts, and multi-column prose), and per-ROI native-to-OCR fallback.
-- **51 built-in OCR languages + native RTL:** Covers 51 languages across 15 RapidOCR script models plus built-in Hebrew (`he`, SVTRv2 INT8 CTC), with native Rust `unicode-bidi` + `arabic_reshaper` support for all 4 RTL scripts (`ar`, `fa`, `ur`, `he`) out of the box. `--lang auto` checks `PP-OCRv6` first and probes only locally installed packs when confidence drops. Also supports custom ONNX recognition models and portable `.zip`/folder packs (`pdf2csv-tables languages add|install`).
+- **51 built-in OCR languages + native RTL:** Covers 51 languages across 15 RapidOCR language routes (12 ONNX models) plus built-in Hebrew (`he`, SVTRv2 INT8 CTC), with native Rust `unicode-bidi` + `arabic_reshaper` support for all 4 RTL scripts (`ar`, `fa`, `ur`, `he`) out of the box. `--lang auto` checks `PP-OCRv6` first and probes only locally installed packs when confidence drops. Also supports custom ONNX recognition models and portable `.zip`/folder packs (`pdf2csv-tables languages add|install`).
 - **OCR homoglyph cleanup & strict verification:** Automatic per-word mixed-script homoglyph normalization (`Cyrillic ↔ Latin`, `Greek ↔ Latin`, `Greek ↔ Cyrillic`, fullwidth Latin) on OCR output, per-cell OCR confidence tracking, bordered-grid row reconciliation, and `--strict` verification (exit code `3`).
 - **Streaming memory bounds & cooperative cancellation:** Pages stream lazily with bounded parallel workers (`--workers 0` auto-scales up to 4 CPU workers while preserving strict page order), configurable `max_pages` / `max_page_pixels` / `max_total_pixels` / `max_image_dimension` (default `3200 px`), tall scrolling-screenshot vertical slicing, and mid-page cooperative cancellation (`extract_tables_with_cancel`).
 - **CSV-ready exports:** Configurable delimiters (`,`, `;`, `tab`, `|`), European number normalization (`1.234,56` → `1234.56`), UTF-8 BOM, CWE-1236 formula sanitization (`none`, `non_numeric`, `strict`), ZIP bundles, and structured JSON manifests.
@@ -286,10 +286,10 @@ Native shared libraries (`libpdfium` and `libonnxruntime`) and ONNX models downl
 | Variable | Purpose |
 | :--- | :--- |
 | `PDF2CSV_LANG` | Default `--lang` OCR language spec (e.g. `en`, `auto`, `de`, `ru+en`, `he`) |
-| `PDF2CSV_LANG_DIR` | Root cache directory for `rapidocr/`, `layout/`, `packs/`, and `runtime/` |
+| `PDF2CSV_LANG_DIR` | Root cache directory for `rapidocr/`, `layout/`, `packs/`, and `runtime/` (`DOCRECAST_LANG_DIR` is honored as a lower-priority compatibility fallback) |
 | `PDF2CSV_LAYOUT` | Default `--layout` mode (`auto` or `always`) |
 | `PDF2CSV_WORKERS` | Default `--workers` count (`0` = auto, `1` = sequential, max `64`) |
-| `PDF2CSV_OFFLINE` | Set `1`/`true`/`yes` to fail fast if any required model or runtime is uncached |
+| `PDF2CSV_OFFLINE` | Set `1`/`true`/`yes` to fail fast if any required model or runtime is uncached (`DOCRECAST_OFFLINE` is honored as a lower-priority compatibility fallback) |
 | `PDF2CSV_ORI_MODEL` | Override path to `pp_lcnet_doc_ori.onnx` |
 | `PDF2CSV_LAYOUT_MODEL` | Override path to `docling_layout_egret_medium*.onnx` |
 | `PDF2CSV_LAYOUT_BASE_URL` | Override HTTPS base URL for downloading layout/orientation ONNX assets |

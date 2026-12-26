@@ -42,11 +42,7 @@ pub(crate) fn ort_runtime_variant_for(acc: &ResolvedAccelerator) -> OrtRuntimeVa
             }
         }
         DeviceMode::Rocm => {
-            let has_rocm = cfg!(feature = "rocm")
-                && (acc.onnx_primary_provider == ROCM_EP
-                    || acc.onnx_providers.iter().any(|p| p == ROCM_EP));
-            let has_migraphx = cfg!(feature = "migraphx") && acc.onnx_primary_provider != ROCM_EP;
-            if has_rocm || has_migraphx {
+            if cfg!(feature = "migraphx") && acc.onnx_primary_provider != ROCM_EP {
                 OrtRuntimeVariant::Migraphx
             } else {
                 OrtRuntimeVariant::Cpu
@@ -539,14 +535,10 @@ mod tests {
             onnx_primary_provider: ROCM_EP.to_owned(),
             warnings: Vec::new(),
         };
-        assert_eq!(
-            ort_runtime_variant_for(&rocm_acc),
-            if cfg!(feature = "rocm") {
-                OrtRuntimeVariant::Migraphx
-            } else {
-                OrtRuntimeVariant::Cpu
-            }
-        );
+        // Legacy `ROCMExecutionProvider` is only provided via a custom `ORT_DYLIB_PATH`
+        // (the pinned MIGraphX wheel ships `MIGraphXExecutionProvider`, not `ROCMExecutionProvider`),
+        // so it never triggers an unwanted MIGraphX wheel download.
+        assert_eq!(ort_runtime_variant_for(&rocm_acc), OrtRuntimeVariant::Cpu);
     }
 
     #[test]

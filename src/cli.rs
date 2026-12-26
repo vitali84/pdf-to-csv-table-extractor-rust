@@ -329,7 +329,7 @@ struct ExtractArgs {
     #[arg(long, short = 'd', value_enum, default_value_t = CliDeviceMode::Auto)]
     device: CliDeviceMode,
 
-    /// GPU device index when using CUDA or ROCm.
+    /// GPU device index when using CUDA, ROCm, or DirectML.
     #[arg(long, default_value_t = 0)]
     gpu_id: u32,
 
@@ -1220,7 +1220,7 @@ fn build_layout_table(statuses: &[LayoutModelStatus], active_provider: Option<&s
                 if active != CPU_EP {
                     active
                 } else {
-                    "GPU EP (CUDA/ROCm)"
+                    "GPU EP (CUDA/ROCm/CoreML/DirectML)"
                 }
             } else {
                 CPU_EP
@@ -1336,7 +1336,7 @@ fn run_doctor(args: DoctorArgs) -> u8 {
             .to_owned()
     };
     info.add_row(vec!["ONNX Runtime", &ort_summary]);
-    info.add_row(vec!["OCR Engine", "opencv + rapidocr (built-in)"]);
+    info.add_row(vec!["OCR Engine", "pure-Rust CV + rapidocr (built-in)"]);
     info.add_row(vec![
         "Offline Mode (PDF2CSV_OFFLINE)",
         if is_offline_mode() {

@@ -1,3 +1,5 @@
+//! Library error types and cooperative cancellation helpers.
+
 use thiserror::Error;
 
 use crate::models::ExtractionResult;

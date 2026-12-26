@@ -59,6 +59,7 @@ jobs:
           export PDF2CSV_LANG_DIR="${ISOLATED_DIR}"
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --no-default-features --all-targets -- -D warnings
           cargo clippy --locked --all-features --all-targets -- -D warnings
           cargo doc --locked --all-features --no-deps --bins --lib
           cargo test --locked --lib
@@ -81,10 +82,21 @@ jobs:
       - name: Audit dependencies with cargo-deny
         uses: EmbarkStudios/cargo-deny-action@v2
 
-      - name: Verify crate package (dry-run)
+      - name: Verify crate package and unpacked tarball tests (dry-run)
+        shell: bash
+        env:
+          PDF2CSV_OFFLINE: "1"
         run: |
           cargo package --locked --list
           cargo publish --dry-run --locked
+          cargo package --locked
+          UNPACK_DIR="${RUNNER_TEMP}/unpacked-release-crate"
+          rm -rf "${UNPACK_DIR}" && mkdir -p "${UNPACK_DIR}"
+          tar -xzf target/package/pdf-to-csv-table-extractor-*.crate -C "${UNPACK_DIR}"
+          CRATE_DIR="$(find "${UNPACK_DIR}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          export PDF2CSV_LANG_DIR="${RUNNER_TEMP}/unpacked-release-offline-cache"
+          mkdir -p "${PDF2CSV_LANG_DIR}"
+          (cd "${CRATE_DIR}" && cargo test --locked)
 
   publish-crates-io:
     name: Publish to crates.io
@@ -148,21 +160,22 @@ jobs:
       - name: Stage release files
         shell: bash
         run: |
-          mkdir -p dist stage
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" stage/
-          cp LICENSE THIRD_PARTY_NOTICES.md README.md stage/
+          NAME="pdf2csv-tables-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "dist" "stage/${NAME}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "stage/${NAME}/"
+          cp LICENSE THIRD_PARTY_NOTICES.md README.md "stage/${NAME}/"
       - name: Package tar.gz archive
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
           NAME="pdf2csv-tables-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          tar -czf "dist/${NAME}.tar.gz" -C stage .
+          tar -czf "dist/${NAME}.tar.gz" -C stage "${NAME}"
       - name: Package zip archive (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
           $name = "pdf2csv-tables-$($env:GITHUB_REF_NAME)-${{ matrix.target }}"
-          Compress-Archive -Path "stage/*" -DestinationPath "dist/$name.zip" -Force
+          Compress-Archive -Path "stage/$name" -DestinationPath "dist/$name.zip" -Force
       - uses: actions/upload-artifact@v4
         with:
           name: cli-${{ matrix.target }}

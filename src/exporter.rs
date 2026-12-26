@@ -1,3 +1,5 @@
+//! RFC 4180 CSV, ZIP archive, JSON manifest export, European number normalization, and CWE-1236 formula sanitization.
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Write};

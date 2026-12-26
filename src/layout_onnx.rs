@@ -1,3 +1,5 @@
+//! ONNX document orientation classification (`pp_lcnet_doc_ori`) and visual page-element layout detection (`docling-layout-egret-medium`).
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
@@ -1466,12 +1468,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let model_path = tmp.path().join("dummy.onnx");
         fs::write(&model_path, b"not-a-model").unwrap();
-        #[cfg(not(all(
-            feature = "coreml",
-            feature = "cuda",
-            feature = "rocm",
-            feature = "directml"
-        )))]
         let empty_lang_dir = tempfile::tempdir().unwrap();
 
         #[cfg(not(feature = "coreml"))]
@@ -1582,7 +1578,7 @@ mod tests {
         }
 
         #[cfg(feature = "coreml")]
-        {
+        if is_offline_mode() || crate::runtime::is_ort_env_initialized() {
             let coreml_acc = ResolvedAccelerator {
                 requested: DeviceMode::CoreMl,
                 resolved_device: DeviceMode::CoreMl,
@@ -1596,9 +1592,9 @@ mod tests {
                 Some(&coreml_acc),
                 true,
                 Some(1),
-                None,
+                Some(empty_lang_dir.path()),
             )
-            .expect_err("strict CoreML on Linux must error");
+            .expect_err("strict CoreML with invalid model or unavailable EP must error");
             assert!(
                 matches!(
                     err,

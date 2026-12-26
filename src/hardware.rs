@@ -1,3 +1,5 @@
+//! Host CPU/cgroup quota detection, GPU discovery, and ONNX Runtime accelerator routing.
+
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -209,7 +211,7 @@ pub fn compute_ort_intra_threads(workers: usize, total_cpus: usize) -> usize {
     (budget / workers).clamp(1, 8)
 }
 
-/// Actionable build & runtime installation instructions for NVIDIA CUDA and AMD ROCm.
+/// Actionable build & runtime installation instructions for supported GPU execution providers.
 pub fn gpu_install_hints() -> BTreeMap<&'static str, &'static str> {
     BTreeMap::from([
         (
@@ -225,6 +227,19 @@ pub fn gpu_install_hints() -> BTreeMap<&'static str, &'static str> {
              1. Build/install with `--features migraphx` (recommended) or `--features rocm`\n  \
              2. Cache MIGraphX ONNX Runtime with `pdf2csv-tables runtime install --variant migraphx` \
              (or set `ORT_DYLIB_PATH`)",
+        ),
+        (
+            "coreml",
+            "Apple CoreML (macOS):\n  \
+             1. Build/install with `--no-default-features --features coreml`\n  \
+             2. Cache the macOS ONNX Runtime with `pdf2csv-tables runtime install --variant cpu` \
+             (bundles `CoreMLExecutionProvider`, or set `ORT_DYLIB_PATH`)",
+        ),
+        (
+            "directml",
+            "Windows DirectML:\n  \
+             1. Build/install with `--no-default-features --features directml`\n  \
+             2. Point `ORT_DYLIB_PATH` to an ONNX Runtime shared library built with `DmlExecutionProvider`",
         ),
     ])
 }
@@ -602,8 +617,10 @@ pub fn resolve_accelerator_with_report(
             DeviceMode::CoreMl,
             COREML_EP,
             "coreml",
-            "Apple CoreML was requested, but ONNX Runtime CoreMLExecutionProvider is unavailable."
-                .to_owned(),
+            format!(
+                "Apple CoreML was requested, but ONNX Runtime CoreMLExecutionProvider is unavailable.\n{}",
+                gpu_install_hints()["coreml"]
+            ),
             gpu_id,
             strict,
             report,
@@ -612,8 +629,10 @@ pub fn resolve_accelerator_with_report(
             DeviceMode::DirectMl,
             DIRECTML_EP,
             "directml",
-            "Windows DirectML was requested, but ONNX Runtime DmlExecutionProvider is unavailable."
-                .to_owned(),
+            format!(
+                "Windows DirectML was requested, but ONNX Runtime DmlExecutionProvider is unavailable.\n{}",
+                gpu_install_hints()["directml"]
+            ),
             gpu_id,
             strict,
             report,
@@ -663,15 +682,22 @@ pub fn resolve_accelerator_with_offline(
             }
             DeviceMode::Rocm
                 if amd_rocm_hw
-                    && (cfg!(feature = "migraphx") || cfg!(feature = "rocm"))
+                    && cfg!(feature = "migraphx")
                     && cached_variant != Some(OrtRuntimeVariant::Migraphx) =>
             {
                 Some(("AMD ROCm", "rocm", OrtRuntimeVariant::Migraphx))
             }
+            DeviceMode::CoreMl
+                if cfg!(all(target_os = "macos", feature = "coreml"))
+                    && cached_variant.is_none() =>
+            {
+                // The pinned macOS CPU ONNX Runtime archive bundles `CoreMLExecutionProvider`.
+                Some(("Apple CoreML", "coreml", OrtRuntimeVariant::Cpu))
+            }
             DeviceMode::Auto if cached_variant.is_none() => {
                 if !nvidia_gpus.is_empty() && cfg!(feature = "cuda") {
                     Some(("NVIDIA CUDA", "cuda", OrtRuntimeVariant::Cuda))
-                } else if amd_rocm_hw && (cfg!(feature = "migraphx") || cfg!(feature = "rocm")) {
+                } else if amd_rocm_hw && cfg!(feature = "migraphx") {
                     Some(("AMD ROCm", "rocm", OrtRuntimeVariant::Migraphx))
                 } else {
                     None
@@ -684,9 +710,12 @@ pub fn resolve_accelerator_with_offline(
             && let Err(err) = ensure_ort_environment_with_offline(lang_dir, variant, Some(false))
         {
             if strict {
+                let hint_suffix = gpu_install_hints()
+                    .get(hint_key)
+                    .map(|hint| format!("\n{hint}"))
+                    .unwrap_or_default();
                 return Err(PdfToCsvError::Runtime(format!(
-                    "{label} was requested, but auto-fetching {variant} ONNX Runtime failed: {err}\n{}",
-                    gpu_install_hints()[hint_key]
+                    "{label} was requested, but auto-fetching {variant} ONNX Runtime failed: {err}{hint_suffix}"
                 )));
             }
             pre_warnings.push(format!(

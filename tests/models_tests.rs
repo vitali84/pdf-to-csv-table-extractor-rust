@@ -418,6 +418,31 @@ fn table_group_formats_records_columns_json_and_markdown() {
     assert!(!cr_md.contains('\r'));
     assert!(cr_md.contains("hello world"));
     assert!(cr_md.contains("x y"));
+
+    // Headerless group with empty `headers` and `num_columns > 0` falls back to `col_1`, `col_2`, ...
+    let mut empty_headers_group = TableGroup::new(
+        3,
+        "table_03_headerless",
+        TableSchema {
+            has_header: false,
+            headers: Vec::new(),
+            normalized_headers: Vec::new(),
+            num_columns: 2,
+            column_types: vec![ColumnType::Text, ColumnType::Numeric],
+            column_x_spans: None,
+            title: None,
+        },
+    );
+    empty_headers_group.rows = vec![vec!["Alpha".into(), "42".into()]];
+    let headerless_md = empty_headers_group.to_markdown();
+    assert_eq!(
+        headerless_md,
+        "| col_1 | col_2 |\n| --- | --- |\n| Alpha | 42 |"
+    );
+
+    // Truly zero-column group still renders empty Markdown.
+    let zero_col_group = TableGroup::new(4, "table_04_empty", TableSchema::default());
+    assert!(zero_col_group.to_markdown().is_empty());
 }
 
 #[test]

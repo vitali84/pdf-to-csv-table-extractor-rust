@@ -1,3 +1,5 @@
+//! Page deskewing, denoising, cell text cleaning, and mixed-script OCR homoglyph normalization.
+
 use std::borrow::Cow;
 use std::f64::consts::PI;
 

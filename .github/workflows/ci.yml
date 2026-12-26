@@ -65,6 +65,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Clippy cross-platform warning check
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy macOS release features (coreml)
+        if: matrix.os == 'macos-15'
+        run: cargo clippy --locked --no-default-features --features coreml --all-targets -- -D warnings
+      - name: Clippy Windows release features (cuda,directml)
+        if: matrix.os == 'windows-latest'
+        run: cargo clippy --locked --no-default-features --features cuda,directml --all-targets -- -D warnings
       - name: Run offline unit, doc, and integration tests
         shell: bash
         env:

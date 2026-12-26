@@ -1,3 +1,5 @@
+//! Bordered and borderless table grid detection and token-to-cell mapping.
+
 pub mod bordered;
 pub mod borderless;
 

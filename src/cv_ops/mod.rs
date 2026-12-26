@@ -1,3 +1,5 @@
+//! Pure-Rust computer vision primitives (filtering, morphology, connected components, geometry, and Hough lines).
+
 pub mod components;
 pub mod distance;
 pub mod filters;

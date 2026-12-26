@@ -1,3 +1,6 @@
+//! Core data types, configuration structs, and serialization models for table extraction.
+
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::fs;
@@ -771,11 +774,19 @@ impl TableGroup {
     }
 
     /// Render this table as a GitHub-Flavored Markdown table string.
+    ///
+    /// When `schema.headers` is empty (for example on headerless tables with `num_columns > 0`),
+    /// falls back to [`TableGroup::column_names`] (`col_1`, `col_2`, ...).
     pub fn to_markdown(&self) -> String {
-        let cols = &self.schema.headers;
-        if cols.is_empty() {
-            return String::new();
-        }
+        let cols: Cow<'_, [String]> = if !self.schema.headers.is_empty() {
+            Cow::Borrowed(&self.schema.headers)
+        } else {
+            let synthesized = self.column_names();
+            if synthesized.is_empty() {
+                return String::new();
+            }
+            Cow::Owned(synthesized)
+        };
         let mut lines = Vec::with_capacity(self.rows.len() + 4);
         if let Some(title) = &self.schema.title {
             lines.push(format!("### {title}"));

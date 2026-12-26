@@ -5,7 +5,7 @@
 # Generated test & benchmark outputs
 output/
 debug_out/
-benchmarks/results.json
+benchmarks/
 *.tmp
 *.crate
 

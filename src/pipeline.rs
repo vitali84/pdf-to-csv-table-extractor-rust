@@ -93,7 +93,7 @@ type RoiRect = (u32, u32, u32, u32);
 type OrientedBox = (f32, f32, RoiRect);
 type GlyphSegments = (InkMask, Vec<(usize, usize)>, usize);
 
-/// Run full document -> preprocessing -> OpenCV/Layout/RapidOCR -> schema grouping extraction.
+/// Run full document -> preprocessing -> pure-Rust CV/Layout/RapidOCR -> schema grouping extraction.
 ///
 /// Accepts PDF paths, raw PDF/image bytes, single image files, image directories, or image lists
 /// via [`InputSource`].

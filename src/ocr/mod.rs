@@ -1,3 +1,5 @@
+//! Built-in ONNX RapidOCR (`PP-OCRv6`/`v5`/`v4`) and Hebrew (`SVTRv2`) detection, classification, recognition, and RTL BiDi assembly.
+
 pub mod bidi;
 pub mod cls;
 pub mod det;

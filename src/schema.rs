@@ -1,3 +1,5 @@
+//! Header detection, column type inference, grid normalization, and cross-page schema-based table grouping.
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
