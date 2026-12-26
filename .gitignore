@@ -2,10 +2,11 @@
 /target/
 **/*.rs.bk
 
-# Generated test & benchmark outputs
+# Generated test, docs & benchmark outputs
 output/
 debug_out/
 benchmarks/
+book/
 *.tmp
 *.crate
 

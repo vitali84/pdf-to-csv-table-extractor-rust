@@ -11,6 +11,11 @@ on:
         required: true
         default: true
         type: boolean
+      publish_docker:
+        description: "Build and push the CPU container image to GHCR from main"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -213,4 +218,110 @@ jobs:
               RELEASE_FLAGS+=(--latest)
             fi
             gh release create "${GITHUB_REF_NAME}" dist/* "${RELEASE_FLAGS[@]}"
+          fi
+
+  publish-docker:
+    name: Publish CPU Docker image to GHCR
+    needs: [verify]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_docker && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Determine container image version tag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "${GITHUB_OUTPUT}"
+          else
+            PKG_VER="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+            echo "tag=v${PKG_VER}" >> "${GITHUB_OUTPUT}"
+          fi
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push CPU container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: cpu
+          push: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/pdf-to-csv-table-extractor-rust:${{ steps.meta.outputs.tag }}
+            ghcr.io/${{ github.repository_owner }}/pdf-to-csv-table-extractor-rust:latest
+
+  update-homebrew:
+    name: Update Homebrew tap formula (optional)
+    needs: [github-release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          merge-multiple: true
+          path: dist/
+      - name: Update Formula/pdf2csv-tables.rb in vitali84/homebrew-tap
+        shell: bash
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -z "${HOMEBREW_TAP_TOKEN}" ]]; then
+            echo "HOMEBREW_TAP_TOKEN secret not configured; skipping automatic Homebrew tap update."
+            exit 0
+          fi
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          MAC_SHA="$(sha256sum "dist/pdf2csv-tables-${TAG}-aarch64-apple-darwin.tar.gz" | awk '{print $1}')"
+          LIN_SHA="$(sha256sum "dist/pdf2csv-tables-${TAG}-x86_64-unknown-linux-gnu.tar.gz" | awk '{print $1}')"
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${GITHUB_REPOSITORY_OWNER}/homebrew-tap.git" tap
+          cd tap
+          mkdir -p Formula
+          cat > Formula/pdf2csv-tables.rb <<EOF
+          class Pdf2csvTables < Formula
+            desc "Fast, lightweight, standalone Rust CLI for extracting tables from PDFs and images into CSVs"
+            homepage "https://github.com/${GITHUB_REPOSITORY_OWNER}/pdf-to-csv-table-extractor-rust"
+            version "${VER}"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/${GITHUB_REPOSITORY_OWNER}/pdf-to-csv-table-extractor-rust/releases/download/${TAG}/pdf2csv-tables-${TAG}-aarch64-apple-darwin.tar.gz"
+                sha256 "${MAC_SHA}"
+              end
+            end
+
+            on_linux do
+              on_intel do
+                url "https://github.com/${GITHUB_REPOSITORY_OWNER}/pdf-to-csv-table-extractor-rust/releases/download/${TAG}/pdf2csv-tables-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "${LIN_SHA}"
+              end
+            end
+
+            def install
+              bin.install "pdf2csv-tables"
+              doc.install "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/pdf2csv-tables --version")
+            end
+          end
+          EOF
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/pdf2csv-tables.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew formula already up to date."
+          else
+            git commit -m "pdf2csv-tables ${TAG}"
+            git push origin HEAD
           fi

@@ -2,6 +2,7 @@
 
 [![Crates.io](https://img.shields.io/crates/v/pdf-to-csv-table-extractor)](https://crates.io/crates/pdf-to-csv-table-extractor)
 [![docs.rs](https://img.shields.io/docsrs/pdf-to-csv-table-extractor)](https://docs.rs/pdf-to-csv-table-extractor)
+[![Guide](https://img.shields.io/badge/docs-guide-blue.svg)](https://vitali84.github.io/pdf-to-csv-table-extractor-rust/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/vitali84/pdf-to-csv-table-extractor-rust/blob/main/LICENSE)
 [![CI](https://github.com/vitali84/pdf-to-csv-table-extractor-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/vitali84/pdf-to-csv-table-extractor-rust/actions/workflows/ci.yml)
 
@@ -20,7 +21,13 @@ Requires Rust `1.92+` (Edition `2024`) on Linux, macOS, or Windows.
 ### CLI (`pdf2csv-tables`)
 
 ```bash
-# Install from crates.io (default features include dynamic CUDA / MIGraphX / ROCm EP support)
+# Prebuilt binary via Homebrew (macOS Apple Silicon & Linux x86_64)
+brew install vitali84/tap/pdf2csv-tables
+
+# Prebuilt binary via cargo-binstall (Linux, macOS, Windows — no compilation)
+cargo binstall pdf-to-csv-table-extractor
+
+# Or build from crates.io (default features include dynamic CUDA / MIGraphX / ROCm EP support)
 cargo install pdf-to-csv-table-extractor
 
 # CPU-only build (smaller compile surface, no GPU EP bindings)
@@ -31,7 +38,13 @@ cargo install pdf-to-csv-table-extractor --no-default-features --features coreml
 
 # Windows (CUDA + DirectML EP)
 cargo install pdf-to-csv-table-extractor --no-default-features --features cuda,directml
+
+# Or run the pre-warmed offline container image from GHCR
+docker run --rm -u "$(id -u):$(id -g)" -e PDF2CSV_OFFLINE=1 -v "$PWD:/data" \
+  ghcr.io/vitali84/pdf-to-csv-table-extractor-rust:latest extract /data/report.pdf -o /data/out
 ```
+
+Prebuilt archives and `SHA256SUMS.txt` are also attached to [GitHub Releases](https://github.com/vitali84/pdf-to-csv-table-extractor-rust/releases/latest), and full CLI / API / Docker guides are published at [vitali84.github.io/pdf-to-csv-table-extractor-rust](https://vitali84.github.io/pdf-to-csv-table-extractor-rust/).
 
 ### Library (`pdf_table_extractor`)
 

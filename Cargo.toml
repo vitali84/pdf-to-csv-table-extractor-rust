@@ -19,6 +19,11 @@ categories = [
 ]
 exclude = [
     ".github/*",
+    ".dockerignore",
+    "Dockerfile",
+    "docker-compose.yml",
+    "book.toml",
+    "docs/*",
     "samples/*",
     "tests/fixtures/*",
     "tests/expected/*",
@@ -84,3 +89,12 @@ zip = { version = "9.9", default-features = false, features = ["deflate-flate2"]
 
 [package.metadata.docs.rs]
 all-features = true
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/pdf2csv-tables-v{ version }-{ target }.tar.gz"
+bin-dir = "pdf2csv-tables-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/pdf2csv-tables-v{ version }-{ target }.zip"
+pkg-fmt = "zip"

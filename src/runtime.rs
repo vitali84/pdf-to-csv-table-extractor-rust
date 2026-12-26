@@ -748,25 +748,25 @@ pub fn ensure_pdfium_library(lang_dir: Option<&Path>, offline: Option<bool>) -> 
     let effective_offline = offline.unwrap_or_else(is_offline_mode);
     let pdfium_dir = get_runtime_dir(lang_dir).join("pdfium");
     let lib_path = pdfium_dir.join(spec.lib_name);
-    let _lock = acquire_path_lock(&lib_path)?;
-
-    if lib_path.is_file() {
-        if sha256_file(&lib_path)? == spec.lib_sha256 {
-            return Ok(lib_path);
-        }
-        if effective_offline {
-            return Err(offline_runtime_error(
-                RuntimeKind::Pdfium,
-                &lib_path,
-                "failed SHA-256 verification",
-            ));
-        }
-    } else if effective_offline {
+    if lib_path.is_file() && sha256_file(&lib_path)? == spec.lib_sha256 {
+        return Ok(lib_path);
+    }
+    if effective_offline {
+        let reason = if lib_path.is_file() {
+            "failed SHA-256 verification"
+        } else {
+            "is not cached"
+        };
         return Err(offline_runtime_error(
             RuntimeKind::Pdfium,
             &lib_path,
-            "is not cached",
+            reason,
         ));
+    }
+
+    let _lock = acquire_path_lock(&lib_path)?;
+    if lib_path.is_file() && sha256_file(&lib_path)? == spec.lib_sha256 {
+        return Ok(lib_path);
     }
 
     fs::create_dir_all(&pdfium_dir)?;
@@ -871,27 +871,32 @@ pub fn ensure_ort_library(
     let effective_offline = offline.unwrap_or_else(is_offline_mode);
     let ort_dir = get_runtime_dir(lang_dir).join("onnxruntime");
     let lib_path = ort_dir.join(spec.lib_name);
-    let _lock = acquire_path_lock(&lib_path)?;
 
-    let companions_ok = verify_ort_companions(&ort_dir, spec.companions)?;
-
-    if lib_path.is_file() {
-        if companions_ok && sha256_file(&lib_path)? == spec.lib_sha256 {
-            return Ok(lib_path);
-        }
-        if effective_offline {
-            return Err(offline_runtime_error(
-                RuntimeKind::OnnxRuntime,
-                &lib_path,
-                "failed verification or is incomplete",
-            ));
-        }
-    } else if effective_offline {
+    if lib_path.is_file()
+        && verify_ort_companions(&ort_dir, spec.companions)?
+        && sha256_file(&lib_path)? == spec.lib_sha256
+    {
+        return Ok(lib_path);
+    }
+    if effective_offline {
+        let reason = if lib_path.is_file() {
+            "failed verification or is incomplete"
+        } else {
+            "is not cached"
+        };
         return Err(offline_runtime_error(
             RuntimeKind::OnnxRuntime,
             &lib_path,
-            "is not cached",
+            reason,
         ));
+    }
+
+    let _lock = acquire_path_lock(&lib_path)?;
+    if lib_path.is_file()
+        && verify_ort_companions(&ort_dir, spec.companions)?
+        && sha256_file(&lib_path)? == spec.lib_sha256
+    {
+        return Ok(lib_path);
     }
 
     fs::create_dir_all(&ort_dir)?;

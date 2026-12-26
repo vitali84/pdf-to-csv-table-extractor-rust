@@ -361,22 +361,22 @@ pub fn ensure_layout_model_with_offline(
         return Ok(target_path);
     }
 
-    let _lock = acquire_path_lock(&target_path)?;
     let effective_offline = offline.unwrap_or_else(is_offline_mode);
+    if target_path.is_file() && sha256_file(&target_path)? == spec.sha256 {
+        return Ok(target_path);
+    }
+    if effective_offline {
+        let reason = if target_path.is_file() {
+            "failed SHA-256 verification"
+        } else {
+            "is not cached"
+        };
+        return Err(offline_layout_error(&spec, &target_path, reason));
+    }
 
-    if target_path.is_file() {
-        if sha256_file(&target_path)? == spec.sha256 {
-            return Ok(target_path);
-        }
-        if effective_offline {
-            return Err(offline_layout_error(
-                &spec,
-                &target_path,
-                "failed SHA-256 verification",
-            ));
-        }
-    } else if effective_offline {
-        return Err(offline_layout_error(&spec, &target_path, "is not cached"));
+    let _lock = acquire_path_lock(&target_path)?;
+    if target_path.is_file() && sha256_file(&target_path)? == spec.sha256 {
+        return Ok(target_path);
     }
 
     let url = layout_model_url(key)?;

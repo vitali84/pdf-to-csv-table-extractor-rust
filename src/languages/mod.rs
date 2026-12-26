@@ -487,7 +487,6 @@ pub(crate) fn ensure_pinned_model_file(
     offline: Option<bool>,
 ) -> Result<PathBuf> {
     let dest = target_dir.join(spec.filename);
-    let _lock = acquire_path_lock(&dest)?;
     let dest_exists = dest.is_file();
     if dest_exists && sha256_file(&dest)? == spec.sha256 {
         return Ok(dest);
@@ -505,6 +504,10 @@ pub(crate) fn ensure_pinned_model_file(
             spec.filename,
             dest.display()
         )));
+    }
+    let _lock = acquire_path_lock(&dest)?;
+    if dest.is_file() && sha256_file(&dest)? == spec.sha256 {
+        return Ok(dest);
     }
     fs::create_dir_all(target_dir)?;
     download_verified_https_with_options_unlocked(

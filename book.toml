@@ -1,0 +1,17 @@
+[book]
+title = "pdf-to-csv-table-extractor (Rust)"
+authors = ["Vitali Mogilevsky"]
+language = "en"
+src = "docs/src"
+description = "Fast, lightweight, standalone Rust library (pdf_table_extractor) and CLI (pdf2csv-tables) for extracting tables from PDFs and images into schema-matched CSVs."
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+default-theme = "rust"
+preferred-dark-theme = "coal"
+git-repository-url = "https://github.com/vitali84/pdf-to-csv-table-extractor-rust"
+edit-url-template = "https://github.com/vitali84/pdf-to-csv-table-extractor-rust/edit/main/{path}"
+site-url = "/pdf-to-csv-table-extractor-rust/"
