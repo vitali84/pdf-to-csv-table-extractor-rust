@@ -7,6 +7,11 @@
 //! schema-matched CSV files, ZIP archives, Markdown tables, JSON, and structured records — with no
 //! Python, PyTorch, Java, Ghostscript, Poppler, Tesseract, or C++ OpenCV dependency.
 //!
+//! For Python workflows (`pandas` / `polars` DataFrames), see the sibling Python implementation on
+//! [GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor) and
+//! [PyPI](https://pypi.org/project/pdf-to-csv-table-extractor/). A free web frontend runs at
+//! [tablecsv.com](https://tablecsv.com).
+//!
 //! # Quick Start
 //!
 //! ```no_run

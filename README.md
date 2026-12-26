@@ -9,6 +9,8 @@ Fast, lightweight, standalone library (`pdf_table_extractor`) and CLI (`pdf2csv-
 
 Digital PDF pages read word coordinates directly from the PDF text layer via dynamically loaded PDFium with zero ML overhead on clean bordered tables (up to **99 pages/s**, **20 ms** cold CLI runs, and **26%–55% lower peak RAM** than the Python implementation). Scanned PDFs, raster images, hybrid/stamped pages, borderless/booktabs tables, and pages with broken `/ToUnicode` font maps run compact ONNX document orientation (`pp_lcnet_doc_ori.onnx`, ~6.8 MB), visual page-element layout detection (`docling_layout_egret_medium`, ~40.4 MB INT8 on CPU / ~78.5 MB FP32 on GPU), pure-Rust grid extraction, and ROI-scoped RapidOCR (`PP-OCRv6`/`v5`/`v4` plus built-in Hebrew `SVTRv2` and 4 RTL scripts). Schema-compatible tables across pages merge into one CSV; unrelated tables export separately.
 
+Looking for Python (`pandas` / `polars` DataFrames, `pip` / `uvx`)? See the sibling Python implementation on [GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor), [PyPI](https://pypi.org/project/pdf-to-csv-table-extractor/), and [Read the Docs](https://pdf-to-csv-table-extactor.readthedocs.io/en/latest/). A free browser frontend runs at [tablecsv.com](https://tablecsv.com), with technical notes at [tablecsv.com/blog](https://tablecsv.com/blog).
+
 ---
 
 ## Install
@@ -222,7 +224,7 @@ All CPU numbers below were measured locally with the standalone Rust benchmark h
 
 ### 4. Rust vs. Python Implementation Comparison (Same Hardware, CPU)
 
-Measured side-by-side on the exact same `Intel Core Ultra 7 270K Plus` host against the sibling Python `pdf-to-csv-table-extractor` (`v1.1.6`, Python `3.14.4`, ONNX Runtime `1.32.0`, 250 DPI, identical sample PDFs and extracted row counts):
+Measured side-by-side on the exact same `Intel Core Ultra 7 270K Plus` host against the sibling Python [`pdf-to-csv-table-extractor`](https://github.com/vitali84/pdf-to-csv-table-extactor) ([PyPI](https://pypi.org/project/pdf-to-csv-table-extractor/), `v1.1.6`, Python `3.14.4`, ONNX Runtime `1.32.0`, 250 DPI, identical sample PDFs and extracted row counts):
 
 #### Cold CLI End-to-End (Wall Time & Peak RSS, `--text-source auto`, CPU)
 
@@ -245,7 +247,7 @@ Measured side-by-side on the exact same `Intel Core Ultra 7 270K Plus` host agai
 | `background_checks.pdf` (1p, 56 rows) | `ocr` | **3.16 s** | 3.29 s | **1.04× faster** |
 | `warn_report.pdf` (16p, 643 rows) | `ocr` | **12.39 s** (1.29 p/s) | 14.61 s (1.10 p/s) | **1.18× faster** |
 
-| Aspect | Rust (`pdf-to-csv-table-extractor` on crates.io) | Python (`pdf-to-csv-table-extractor` on PyPI) |
+| Aspect | Rust ([`pdf-to-csv-table-extractor` on crates.io](https://crates.io/crates/pdf-to-csv-table-extractor)) | Python ([`pdf-to-csv-table-extractor` on PyPI](https://pypi.org/project/pdf-to-csv-table-extractor/)) |
 | :--- | :--- | :--- |
 | Runtime footprint | Single native binary (~59–345 MiB RSS, zero interpreter) | Python 3.11–3.14 + NumPy + OpenCV (~130–466 MiB RSS) |
 | RTL scripts (`ar`, `fa`, `ur`, `he`) | Built in (`unicode-bidi` + `arabic_reshaper`) | Hebrew built in; `[rtl]` extra needed for `ar`/`fa`/`ur` |
