@@ -566,11 +566,11 @@ html.ayu .diagram-light {
     display: inline-block;
 }
 
-.bench-dot.rust {
+.bench-dot.is-rust {
     background-color: var(--accent);
 }
 
-.bench-dot.py {
+.bench-dot.is-py {
     background-color: var(--bar-neutral);
 }
 
@@ -633,11 +633,11 @@ html.ayu .diagram-light {
     border-radius: 4px;
 }
 
-.bench-fill.rust {
+.bench-fill.is-rust {
     background-color: var(--accent);
 }
 
-.bench-fill.py {
+.bench-fill.is-py {
     background-color: var(--bar-neutral);
 }
 
@@ -650,7 +650,7 @@ html.ayu .diagram-light {
     white-space: nowrap;
 }
 
-.bench-val.rust {
+.bench-val.is-rust {
     color: var(--fg);
     font-weight: 500;
 }

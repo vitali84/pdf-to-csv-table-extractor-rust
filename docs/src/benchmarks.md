@@ -40,8 +40,8 @@ Measured on the same host against the sibling Python [`pdf-to-csv-table-extracto
       <span class="bench-card-sub">lower is faster</span>
     </div>
     <div class="bench-legend">
-      <span class="bench-legend-item"><span class="bench-dot rust"></span>Rust CLI</span>
-      <span class="bench-legend-item"><span class="bench-dot py"></span>Python CLI</span>
+      <span class="bench-legend-item"><span class="bench-dot is-rust"></span>Rust CLI</span>
+      <span class="bench-legend-item"><span class="bench-dot is-py"></span>Python CLI</span>
     </div>
     <div class="bench-group">
       <div class="bench-group-head">
@@ -50,12 +50,12 @@ Measured on the same host against the sibling Python [`pdf-to-csv-table-extracto
       </div>
       <div class="bench-bar-row">
         <span class="bench-lang">Rust</span>
-        <div class="bench-track"><div class="bench-fill rust" style="width: 3%"></div></div>
-        <span class="bench-val rust">0.02 s</span>
+        <div class="bench-track"><div class="bench-fill is-rust" style="width: 3%"></div></div>
+        <span class="bench-val is-rust">0.02 s</span>
       </div>
       <div class="bench-bar-row">
         <span class="bench-lang">Python</span>
-        <div class="bench-track"><div class="bench-fill py" style="width: 14%"></div></div>
+        <div class="bench-track"><div class="bench-fill is-py" style="width: 14%"></div></div>
         <span class="bench-val">0.18 s</span>
       </div>
     </div>
@@ -66,12 +66,12 @@ Measured on the same host against the sibling Python [`pdf-to-csv-table-extracto
       </div>
       <div class="bench-bar-row">
         <span class="bench-lang">Rust</span>
-        <div class="bench-track"><div class="bench-fill rust" style="width: 16.3%"></div></div>
-        <span class="bench-val rust">0.21 s</span>
+        <div class="bench-track"><div class="bench-fill is-rust" style="width: 16.3%"></div></div>
+        <span class="bench-val is-rust">0.21 s</span>
       </div>
       <div class="bench-bar-row">
         <span class="bench-lang">Python</span>
-        <div class="bench-track"><div class="bench-fill py" style="width: 38.8%"></div></div>
+        <div class="bench-track"><div class="bench-fill is-py" style="width: 38.8%"></div></div>
         <span class="bench-val">0.50 s</span>
       </div>
     </div>
@@ -82,12 +82,12 @@ Measured on the same host against the sibling Python [`pdf-to-csv-table-extracto
       </div>
       <div class="bench-bar-row">
         <span class="bench-lang">Rust</span>
-        <div class="bench-track"><div class="bench-fill rust" style="width: 83.7%"></div></div>
-        <span class="bench-val rust">1.08 s</span>
+        <div class="bench-track"><div class="bench-fill is-rust" style="width: 83.7%"></div></div>
+        <span class="bench-val is-rust">1.08 s</span>
       </div>
       <div class="bench-bar-row">
         <span class="bench-lang">Python</span>
-        <div class="bench-track"><div class="bench-fill py" style="width: 100%"></div></div>
+        <div class="bench-track"><div class="bench-fill is-py" style="width: 100%"></div></div>
         <span class="bench-val">1.29 s</span>
       </div>
     </div>
@@ -99,8 +99,8 @@ Measured on the same host against the sibling Python [`pdf-to-csv-table-extracto
       <span class="bench-card-sub">lower is lighter</span>
     </div>
     <div class="bench-legend">
-      <span class="bench-legend-item"><span class="bench-dot rust"></span>Rust CLI</span>
-      <span class="bench-legend-item"><span class="bench-dot py"></span>Python CLI</span>
+      <span class="bench-legend-item"><span class="bench-dot is-rust"></span>Rust CLI</span>
+      <span class="bench-legend-item"><span class="bench-dot is-py"></span>Python CLI</span>
     </div>
     <div class="bench-group">
       <div class="bench-group-head">
@@ -109,12 +109,12 @@ Measured on the same host against the sibling Python [`pdf-to-csv-table-extracto
       </div>
       <div class="bench-bar-row">
         <span class="bench-lang">Rust</span>
-        <div class="bench-track"><div class="bench-fill rust" style="width: 12.6%"></div></div>
-        <span class="bench-val rust">58.8 MiB</span>
+        <div class="bench-track"><div class="bench-fill is-rust" style="width: 12.6%"></div></div>
+        <span class="bench-val is-rust">58.8 MiB</span>
       </div>
       <div class="bench-bar-row">
         <span class="bench-lang">Python</span>
-        <div class="bench-track"><div class="bench-fill py" style="width: 27.8%"></div></div>
+        <div class="bench-track"><div class="bench-fill is-py" style="width: 27.8%"></div></div>
         <span class="bench-val">129.6 MiB</span>
       </div>
     </div>
@@ -125,12 +125,12 @@ Measured on the same host against the sibling Python [`pdf-to-csv-table-extracto
       </div>
       <div class="bench-bar-row">
         <span class="bench-lang">Rust</span>
-        <div class="bench-track"><div class="bench-fill rust" style="width: 43.5%"></div></div>
-        <span class="bench-val rust">202.7 MiB</span>
+        <div class="bench-track"><div class="bench-fill is-rust" style="width: 43.5%"></div></div>
+        <span class="bench-val is-rust">202.7 MiB</span>
       </div>
       <div class="bench-bar-row">
         <span class="bench-lang">Python</span>
-        <div class="bench-track"><div class="bench-fill py" style="width: 79.5%"></div></div>
+        <div class="bench-track"><div class="bench-fill is-py" style="width: 79.5%"></div></div>
         <span class="bench-val">370.6 MiB</span>
       </div>
     </div>
@@ -141,12 +141,12 @@ Measured on the same host against the sibling Python [`pdf-to-csv-table-extracto
       </div>
       <div class="bench-bar-row">
         <span class="bench-lang">Rust</span>
-        <div class="bench-track"><div class="bench-fill rust" style="width: 74%"></div></div>
-        <span class="bench-val rust">345.0 MiB</span>
+        <div class="bench-track"><div class="bench-fill is-rust" style="width: 74%"></div></div>
+        <span class="bench-val is-rust">345.0 MiB</span>
       </div>
       <div class="bench-bar-row">
         <span class="bench-lang">Python</span>
-        <div class="bench-track"><div class="bench-fill py" style="width: 100%"></div></div>
+        <div class="bench-track"><div class="bench-fill is-py" style="width: 100%"></div></div>
         <span class="bench-val">466.1 MiB</span>
       </div>
     </div>
