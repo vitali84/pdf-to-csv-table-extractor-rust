@@ -1,9 +1,11 @@
-//! Local PDF and image table extraction into schema-matched CSVs.
+//! Fast, lightweight, standalone Rust library for local PDF and image table extraction into
+//! schema-matched CSVs.
 //!
 //! `pdf_table_extractor` (published on crates.io as `pdf-to-csv-table-extractor`, paired with the
-//! `pdf2csv-tables` CLI) extracts tables from digital PDFs, scanned PDFs, and raster images into
+//! `pdf2csv-tables` CLI) compiles to a single native binary with constant-RAM streaming and low
+//! memory overhead, extracting tables from digital PDFs, scanned PDFs, and raster images into
 //! schema-matched CSV files, ZIP archives, Markdown tables, JSON, and structured records — with no
-//! Python, Java, Ghostscript, Poppler, Tesseract, or C++ OpenCV dependency.
+//! Python, PyTorch, Java, Ghostscript, Poppler, Tesseract, or C++ OpenCV dependency.
 //!
 //! # Quick Start
 //!
