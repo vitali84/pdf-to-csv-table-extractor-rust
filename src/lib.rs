@@ -82,9 +82,9 @@ pub mod schema;
 pub use cv_tables::{
     DetectedGrid, MapTableOptions, build_roi_scoped_table_grid,
     build_roi_scoped_table_grid_with_options, compute_column_x_spans, detect_bordered_tables,
-    detect_borderless_tables, filter_bordered_grids_by_layout,
+    detect_borderless_tables, filter_bordered_grids_by_layout, find_consensus_column_bands,
     has_suspicious_digital_bordered_grid, is_valid_roi_bordered_grid, map_tokens_to_table,
-    map_tokens_to_table_with_options,
+    map_tokens_to_table_with_diagnostics, map_tokens_to_table_with_options,
 };
 pub use debug_viz::{render_debug_overlay, render_debug_overlay_with_groups, save_debug_overlays};
 

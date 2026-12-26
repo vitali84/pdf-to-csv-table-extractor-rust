@@ -312,6 +312,125 @@ pub fn adaptive_threshold_mean_inv(gray: &GrayImage, block_size: u32, c: i32) ->
     GrayImage::from_raw(w, h, out).unwrap_or_else(|| GrayImage::new(w, h))
 }
 
+fn opencv_gaussian_kernel_1d(ksize: usize) -> Vec<f32> {
+    // Match OpenCV's `cv::getGaussianKernel(ksize, 0)` exact tables for small odd sizes.
+    match ksize {
+        1 => return vec![1.0],
+        3 => return vec![0.25, 0.5, 0.25],
+        5 => return vec![0.0625, 0.25, 0.375, 0.25, 0.0625],
+        7 => {
+            return vec![
+                0.03125, 0.109375, 0.21875, 0.28125, 0.21875, 0.109375, 0.03125,
+            ];
+        }
+        _ => {}
+    }
+    let r = (ksize / 2) as f64;
+    let sigma = 0.3 * (r - 1.0) + 0.8;
+    let inv_two_sigma_sq = -0.5 / (sigma * sigma);
+    let mut kernel = Vec::with_capacity(ksize);
+    let mut sum = 0.0_f64;
+    for i in 0..ksize {
+        let x = (i as f64) - r;
+        let w = (x * x * inv_two_sigma_sq).exp();
+        kernel.push(w);
+        sum += w;
+    }
+    let inv_sum = 1.0 / sum;
+    kernel.into_iter().map(|w| (w * inv_sum) as f32).collect()
+}
+
+/// Apply OpenCV-compatible `ADAPTIVE_THRESH_GAUSSIAN_C | THRESH_BINARY_INV` with replicated borders.
+pub fn adaptive_threshold_gaussian_inv(gray: &GrayImage, block_size: u32, c: i32) -> GrayImage {
+    let (w, h) = gray.dimensions();
+    if w == 0 || h == 0 {
+        return GrayImage::new(w, h);
+    }
+    let b = (block_size.max(3) | 1) as usize;
+    let r = (b / 2) as isize;
+    let wu = w as usize;
+    let hu = h as usize;
+    let wi = wu as isize - 1;
+    let hi = hu as isize - 1;
+    let raw = gray.as_raw();
+    let kernel = opencv_gaussian_kernel_1d(b);
+    let parallel = allow_nested_parallel(wu.saturating_mul(hu));
+
+    // Horizontal separable Gaussian pass (replicated borders).
+    let mut horiz = vec![0.0_f32; wu * hu];
+    let horiz_row = |src_row: &[u8], dst_row: &mut [f32]| {
+        let ru = r as usize;
+        let interior_end = wu.saturating_sub(ru);
+        for (x, slot) in dst_row.iter_mut().enumerate() {
+            let mut acc = 0.0_f32;
+            if x >= ru && x < interior_end {
+                let base = x - ru;
+                for (k, &kw) in kernel.iter().enumerate() {
+                    acc += kw * f32::from(src_row[base + k]);
+                }
+            } else {
+                let xi = x as isize;
+                for (k, &kw) in kernel.iter().enumerate() {
+                    let sx = (xi + k as isize - r).clamp(0, wi) as usize;
+                    acc += kw * f32::from(src_row[sx]);
+                }
+            }
+            *slot = acc;
+        }
+    };
+    if parallel {
+        horiz
+            .par_chunks_exact_mut(wu)
+            .zip(raw.par_chunks_exact(wu))
+            .for_each(|(dst_row, src_row)| horiz_row(src_row, dst_row));
+    } else {
+        horiz
+            .chunks_exact_mut(wu)
+            .zip(raw.chunks_exact(wu))
+            .for_each(|(dst_row, src_row)| horiz_row(src_row, dst_row));
+    }
+
+    // Vertical pass + THRESH_BINARY_INV (`src <= round(mean) - c`), reusing scratch per thread.
+    let mut out = vec![0u8; wu * hu];
+    let c_i64 = i64::from(c);
+    let vert_row = |y: usize, src_row: &[u8], out_row: &mut [u8], row_acc: &mut [f32]| {
+        let yi = y as isize;
+        row_acc.fill(0.0);
+        for (k, &kw) in kernel.iter().enumerate() {
+            let sy = (yi + k as isize - r).clamp(0, hi) as usize;
+            let h_row = &horiz[sy * wu..(sy + 1) * wu];
+            for (acc, &hv) in row_acc.iter_mut().zip(h_row.iter()) {
+                *acc += kw * hv;
+            }
+        }
+        for ((&mean_f, &px), dst) in row_acc.iter().zip(src_row.iter()).zip(out_row.iter_mut()) {
+            let mean = mean_f.round().clamp(0.0, 255.0) as i64;
+            *dst = if i64::from(px) <= mean - c_i64 {
+                255
+            } else {
+                0
+            };
+        }
+    };
+    if parallel {
+        out.par_chunks_exact_mut(wu)
+            .zip(raw.par_chunks_exact(wu))
+            .enumerate()
+            .for_each_init(
+                || vec![0.0_f32; wu],
+                |row_acc, (y, (out_row, src_row))| vert_row(y, src_row, out_row, row_acc),
+            );
+    } else {
+        let mut row_acc = vec![0.0_f32; wu];
+        out.chunks_exact_mut(wu)
+            .zip(raw.chunks_exact(wu))
+            .enumerate()
+            .for_each(|(y, (out_row, src_row))| vert_row(y, src_row, out_row, &mut row_acc));
+    }
+
+    GrayImage::from_raw(w, h, out).unwrap_or_else(|| GrayImage::new(w, h))
+}
+
 fn fast_otsu_level(raw: &[u8]) -> u8 {
     let mut hist = [0u32; 256];
     let (chunks, rem) = raw.as_chunks::<4>();
@@ -954,5 +1073,74 @@ mod tests {
         assert_eq!(strip_edges.dimensions(), (2, 3));
         assert!(strip_edges.as_raw().contains(&255));
         assert_eq!(canny(&GrayImage::new(1, 1), 50.0, 150.0).as_raw(), &[0]);
+    }
+
+    #[test]
+    fn adaptive_threshold_gaussian_inv_detects_dark_ink_and_handles_empty() {
+        assert_eq!(
+            adaptive_threshold_gaussian_inv(&GrayImage::new(0, 0), 25, 18).dimensions(),
+            (0, 0)
+        );
+        // Flat image: pixel == mean > mean - 18 -> all 0.
+        let flat = GrayImage::from_pixel(64, 64, Luma([220]));
+        let flat_out = adaptive_threshold_gaussian_inv(&flat, 25, 18);
+        assert!(flat_out.as_raw().iter().all(|&v| v == 0));
+
+        // Extreme c values must never overflow i32 (`mean - c` evaluated in i64).
+        let max_c = adaptive_threshold_gaussian_inv(&flat, 5, i32::MAX);
+        assert!(max_c.as_raw().iter().all(|&v| v == 0));
+        let min_c = adaptive_threshold_gaussian_inv(&flat, 5, i32::MIN);
+        assert!(min_c.as_raw().iter().all(|&v| v == 255));
+
+        // Dark 4px bar on light paper -> bar pixels become 255, distant background stays 0.
+        let mut page = GrayImage::from_pixel(80, 80, Luma([240]));
+        for y in 36..40 {
+            for x in 20..60 {
+                page.put_pixel(x, y, Luma([30]));
+            }
+        }
+        let bin = adaptive_threshold_gaussian_inv(&page, 25, 18);
+        assert_eq!(bin.get_pixel(40, 38)[0], 255);
+        assert_eq!(bin.get_pixel(5, 5)[0], 0);
+
+        // Brute-force 2D separable Gaussian reference parity for small (3, 7) and larger (11) kernels.
+        let mut pattern = GrayImage::new(29, 23);
+        for y in 0..23u32 {
+            for x in 0..29u32 {
+                let v = ((x * 37 + y * 53 + (x ^ y) * 19) % 256) as u8;
+                pattern.put_pixel(x, y, Luma([v]));
+            }
+        }
+        for &b in &[3u32, 7, 11] {
+            let k = opencv_gaussian_kernel_1d(b as usize);
+            let r = (b / 2) as isize;
+            let got = adaptive_threshold_gaussian_inv(&pattern, b, 10);
+            for y in 0..23usize {
+                for x in 0..29usize {
+                    let mut sum = 0.0_f64;
+                    for (ky, &wy) in k.iter().enumerate() {
+                        let sy = (y as isize + ky as isize - r).clamp(0, 22) as u32;
+                        let mut hsum = 0.0_f64;
+                        for (kx, &wx) in k.iter().enumerate() {
+                            let sx = (x as isize + kx as isize - r).clamp(0, 28) as u32;
+                            hsum += f64::from(wx) * f64::from(pattern.get_pixel(sx, sy)[0]);
+                        }
+                        sum += f64::from(wy) * hsum;
+                    }
+                    let expected = if i64::from(pattern.get_pixel(x as u32, y as u32)[0])
+                        <= sum.round().clamp(0.0, 255.0) as i64 - 10
+                    {
+                        255
+                    } else {
+                        0
+                    };
+                    assert_eq!(
+                        got.get_pixel(x as u32, y as u32)[0],
+                        expected,
+                        "mismatch at ({x},{y}) for block_size={b}"
+                    );
+                }
+            }
+        }
     }
 }

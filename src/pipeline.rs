@@ -8,15 +8,15 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use image::{GrayImage, RgbImage};
 
 use crate::cv_ops::{
-    KernelShape, ResizeFilter, adaptive_threshold_mean_inv, connected_components_with_stats,
-    dilate, morph_open, resize_gray, rgb_to_gray, rotate_rgb_90_ccw, rotate_rgb_90_cw,
-    rotate_rgb_180,
+    KernelShape, ResizeFilter, adaptive_threshold_gaussian_inv, adaptive_threshold_mean_inv,
+    connected_components_with_stats, dilate, morph_open, resize_gray, rgb_to_gray,
+    rotate_rgb_90_ccw, rotate_rgb_90_cw, rotate_rgb_180,
 };
 use crate::cv_tables::{
     BorderedScratch, DetectedGrid, MapTableOptions, build_roi_scoped_table_grid_with_options,
     detect_bordered_tables_with_scratch, detect_borderless_tables, filter_bordered_grids_by_layout,
     has_suspicious_digital_bordered_grid, is_valid_roi_bordered_grid, join_cell_tokens,
-    map_tokens_to_table_with_options,
+    map_tokens_to_table_with_diagnostics, map_tokens_to_table_with_options,
 };
 use crate::debug_viz::write_debug_overlay_page;
 use crate::error::{CancelCheck, PdfToCsvError, Result, check_cancelled};
@@ -381,6 +381,11 @@ where
         native_text_pages: acc.native_text_pages,
         ocr_pages: acc.ocr_pages,
         layout_pages: acc.layout_pages,
+        ocr_invoked_pages: acc.ocr_invoked_pages,
+        ocr_token_count: acc.ocr_token_count,
+        zero_table_fallback_pages: acc.zero_table_fallback_pages,
+        borderless_prose_rejected: acc.borderless_prose_rejected,
+        layout_label_counts: acc.layout_label_counts,
         detected_ocr_lang,
         ocr_lang_uncertain,
         rotated_pages: acc.rotated_pages,
@@ -588,6 +593,28 @@ impl<'a> PipelineContext<'a> {
     }
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct PageDiagnostics {
+    layout_labels: BTreeMap<String, usize>,
+    ocr_invoked: bool,
+    ocr_token_count: usize,
+    zero_table_fallback: bool,
+    borderless_prose_rejected: usize,
+}
+
+impl PageDiagnostics {
+    fn record_layout_labels(&mut self, layout_res: &PageLayoutResult) {
+        self.layout_labels.clear();
+        for reg in &layout_res.regions {
+            *self.layout_labels.entry(reg.label.clone()).or_insert(0) += 1;
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[derive(Debug)]
 struct PageOutcome {
     page_number: usize,
@@ -597,6 +624,7 @@ struct PageOutcome {
     layout_used: bool,
     rotated_angle: Option<i32>,
     debug_image: Option<RgbImage>,
+    diagnostics: PageDiagnostics,
 }
 
 struct ResultAccumulator {
@@ -615,6 +643,11 @@ struct ResultAccumulator {
     ocr_pages: usize,
     ocr_tables_count: usize,
     layout_pages: usize,
+    ocr_invoked_pages: usize,
+    ocr_token_count: usize,
+    zero_table_fallback_pages: usize,
+    borderless_prose_rejected: usize,
+    layout_label_counts: BTreeMap<String, usize>,
 }
 
 impl ResultAccumulator {
@@ -638,6 +671,11 @@ impl ResultAccumulator {
             ocr_pages: 0,
             ocr_tables_count: 0,
             layout_pages: 0,
+            ocr_invoked_pages: 0,
+            ocr_token_count: 0,
+            zero_table_fallback_pages: 0,
+            borderless_prose_rejected: 0,
+            layout_label_counts: BTreeMap::new(),
         }
     }
 
@@ -659,6 +697,13 @@ impl ResultAccumulator {
         }
         if outcome.layout_used {
             self.layout_pages += 1;
+        }
+        self.ocr_invoked_pages += usize::from(outcome.diagnostics.ocr_invoked);
+        self.ocr_token_count += outcome.diagnostics.ocr_token_count;
+        self.zero_table_fallback_pages += usize::from(outcome.diagnostics.zero_table_fallback);
+        self.borderless_prose_rejected += outcome.diagnostics.borderless_prose_rejected;
+        for (lbl, cnt) in outcome.diagnostics.layout_labels {
+            *self.layout_label_counts.entry(lbl).or_insert(0) += cnt;
         }
         if let Some(deg) = outcome.rotated_angle
             && matches!(deg, 90 | 180 | 270)
@@ -1059,6 +1104,28 @@ trait PageFlowOps {
     fn detect_layout(&self, rgb: &RgbImage, ctx: &PipelineContext<'_>) -> Result<PageLayoutResult>;
 
     #[allow(clippy::too_many_arguments)]
+    fn dispatch_selective_ocr(
+        &self,
+        work_page: &PageImage,
+        ctx: &PipelineContext<'_>,
+        grids: &[DetectedGrid],
+        detect_borderless: bool,
+        crop_box: Option<RoiRect>,
+        orientation_probe: Option<&mut Option<i32>>,
+        cached_upgrade: &mut Option<(PageImage, f32, f32, f32, f32)>,
+    ) -> Result<Vec<OcrToken>> {
+        RealLayoutOcrOps.dispatch_selective_ocr(
+            work_page,
+            ctx,
+            grids,
+            detect_borderless,
+            crop_box,
+            orientation_probe,
+            cached_upgrade,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn extract_regions(
         &self,
         work_page: &PageImage,
@@ -1069,8 +1136,34 @@ trait PageFlowOps {
         use_native_layer: bool,
         allow_ocr: bool,
         orientation_probe: Option<&mut Option<i32>>,
+        diag: &mut PageDiagnostics,
         scratch: &mut BorderedScratch,
     ) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)>;
+}
+
+struct PageFlowOcrAdapter<'a, O: PageFlowOps + ?Sized>(&'a O);
+
+impl<O: PageFlowOps + ?Sized> LayoutOcrOps for PageFlowOcrAdapter<'_, O> {
+    fn dispatch_selective_ocr(
+        &self,
+        work_page: &PageImage,
+        ctx: &PipelineContext<'_>,
+        grids: &[DetectedGrid],
+        detect_borderless: bool,
+        crop_box: Option<RoiRect>,
+        orientation_probe: Option<&mut Option<i32>>,
+        cached_upgrade: &mut Option<(PageImage, f32, f32, f32, f32)>,
+    ) -> Result<Vec<OcrToken>> {
+        self.0.dispatch_selective_ocr(
+            work_page,
+            ctx,
+            grids,
+            detect_borderless,
+            crop_box,
+            orientation_probe,
+            cached_upgrade,
+        )
+    }
 }
 
 struct RealPageFlowOps;
@@ -1112,9 +1205,10 @@ impl PageFlowOps for RealPageFlowOps {
         use_native_layer: bool,
         allow_ocr: bool,
         orientation_probe: Option<&mut Option<i32>>,
+        diag: &mut PageDiagnostics,
         scratch: &mut BorderedScratch,
     ) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)> {
-        extract_layout_regions_and_grids(
+        extract_layout_regions_and_grids_with_ops(
             work_page,
             work_gray,
             ctx,
@@ -1123,7 +1217,9 @@ impl PageFlowOps for RealPageFlowOps {
             use_native_layer,
             allow_ocr,
             orientation_probe,
+            diag,
             scratch,
+            &RealLayoutOcrOps,
         )
     }
 }
@@ -1170,12 +1266,14 @@ fn process_page_with_ops<O: PageFlowOps>(
             layout_used: false,
             rotated_angle: None,
             debug_image: keep_debug.then_some(kept_page.image),
+            diagnostics: PageDiagnostics::default(),
         });
     }
 
     // Categories 1 & 2: Pure-digital native PDF page.
     if use_native_layer && page.source_mode == PageSourceMode::Render && !page.has_raster_scan {
         let mut work_page = preprocess_page(page, config);
+        let mut diag = PageDiagnostics::default();
         let tables;
         let used_native;
         let layout_used;
@@ -1227,6 +1325,7 @@ fn process_page_with_ops<O: PageFlowOps>(
             ensure_page_rgb_from_gray(&mut work_page);
             ctx.check_cancelled()?;
             let layout_res = ops.detect_layout(&work_page.image, ctx)?;
+            diag.record_layout_labels(&layout_res);
             layout_used = true;
             let work_gray = get_page_gray(&work_page);
             let (extracted, any_ocr_ran, _) = ops.extract_regions(
@@ -1238,6 +1337,7 @@ fn process_page_with_ops<O: PageFlowOps>(
                 true,
                 allow_ocr,
                 None,
+                &mut diag,
                 scratch,
             )?;
             tables = extracted;
@@ -1255,6 +1355,7 @@ fn process_page_with_ops<O: PageFlowOps>(
             layout_used,
             rotated_angle: None,
             debug_image: keep_debug.then_some(work_page.image),
+            diagnostics: diag,
         });
     }
 
@@ -1277,6 +1378,7 @@ fn process_page_with_ops<O: PageFlowOps>(
                     layout_used: false,
                     rotated_angle,
                     debug_image: keep_debug.then_some(work_page.image),
+                    diagnostics: PageDiagnostics::default(),
                 });
             }
             return extract_scanned_with_layout_with_ops(
@@ -1284,9 +1386,11 @@ fn process_page_with_ops<O: PageFlowOps>(
             );
         }
 
+        let mut diag = PageDiagnostics::default();
         ensure_page_rgb_from_gray(&mut work_page);
         ctx.check_cancelled()?;
         let mut layout_res = ops.detect_layout(&work_page.image, ctx)?;
+        diag.record_layout_labels(&layout_res);
         let layout_used = true;
         let mut bordered_grids =
             detect_bordered_tables_with_scratch(get_page_gray(&work_page).as_ref(), 1, 2, scratch);
@@ -1337,7 +1441,13 @@ fn process_page_with_ops<O: PageFlowOps>(
         let mut ori_confident = true;
         let mut ori_needs_verify = false;
         let mut rotated_initially = false;
-        let mut orig_hybrid: Option<(PageImage, PageLayoutResult, Vec<DetectedGrid>, bool)> = None;
+        let mut orig_hybrid: Option<(
+            PageImage,
+            PageLayoutResult,
+            Vec<DetectedGrid>,
+            bool,
+            PageDiagnostics,
+        )> = None;
         if !has_native_populated_table
             && config.auto_rotate
             && work_page.rotation_angle == 0
@@ -1352,6 +1462,7 @@ fn process_page_with_ops<O: PageFlowOps>(
                         layout_res.clone(),
                         bordered_grids.clone(),
                         use_native_layer,
+                        diag.clone(),
                     ));
                     work_page =
                         rotate_and_deskew_page(work_page, pred.rotate_cw_to_upright, config)?;
@@ -1360,7 +1471,9 @@ fn process_page_with_ops<O: PageFlowOps>(
                         ori_needs_verify = true;
                     }
                     ctx.check_cancelled()?;
+                    diag.reset();
                     layout_res = ops.detect_layout(&work_page.image, ctx)?;
+                    diag.record_layout_labels(&layout_res);
                     bordered_grids = detect_bordered_tables_with_scratch(
                         get_page_gray(&work_page).as_ref(),
                         1,
@@ -1399,6 +1512,7 @@ fn process_page_with_ops<O: PageFlowOps>(
                 &bordered_grids,
                 layout_used,
                 keep_debug,
+                diag,
                 scratch,
                 ops,
             );
@@ -1429,6 +1543,7 @@ fn process_page_with_ops<O: PageFlowOps>(
                 use_native_layer,
                 allow_ocr,
                 probe_rot.as_mut(),
+                &mut diag,
                 scratch,
             )?
         };
@@ -1450,6 +1565,7 @@ fn process_page_with_ops<O: PageFlowOps>(
             }
             tentative_auto = probe_auto;
             extracted.clear();
+            diag = probe_outcome.diagnostics;
             (probe_outcome.rotated_angle, probe_outcome.debug_image)
         } else {
             let rotated_angle = matches!(work_page.rotation_angle, 90 | 180 | 270)
@@ -1468,14 +1584,18 @@ fn process_page_with_ops<O: PageFlowOps>(
                 layout_used,
                 rotated_angle: fallback_rotated_angle,
                 debug_image: fallback_debug_image,
+                diagnostics: diag,
             });
         }
 
         if rotated_initially
             && extracted.is_empty()
-            && let Some((orig_page, orig_layout, orig_grids, orig_use_native)) = orig_hybrid.take()
+            && let Some((orig_page, orig_layout, orig_grids, orig_use_native, orig_pre_diag)) =
+                orig_hybrid.take()
         {
             ctx.check_cancelled()?;
+            let rot_diag_snapshot = diag;
+            diag = orig_pre_diag;
             let orig_gray = get_page_gray(&orig_page);
             let (orig_extracted, orig_any_ocr, _) = ops.extract_regions(
                 &orig_page,
@@ -1486,6 +1606,7 @@ fn process_page_with_ops<O: PageFlowOps>(
                 orig_use_native,
                 allow_ocr,
                 None,
+                &mut diag,
                 scratch,
             )?;
             if !orig_extracted.is_empty() {
@@ -1498,9 +1619,11 @@ fn process_page_with_ops<O: PageFlowOps>(
                     layout_used,
                     rotated_angle: None,
                     debug_image: keep_debug.then_some(orig_page.image),
+                    diagnostics: diag,
                 });
             }
             if !orig_any_ocr {
+                diag = rot_diag_snapshot;
                 AutoLangState::commit_tentative(ctx.auto_state.as_ref(), tentative_auto.as_ref());
             }
         }
@@ -1514,6 +1637,7 @@ fn process_page_with_ops<O: PageFlowOps>(
             layout_used,
             rotated_angle: fallback_rotated_angle,
             debug_image: fallback_debug_image,
+            diagnostics: diag,
         });
     }
 
@@ -1535,6 +1659,7 @@ fn extract_scanned_with_layout_with_ops<O: PageFlowOps>(
     let image_index = page.image_index;
     let config = ctx.config;
     let mut work_page = page;
+    let mut diag = PageDiagnostics::default();
 
     if !already_preprocessed && is_blank_page_gray(get_page_gray(&work_page).as_ref()) {
         return Ok(PageOutcome {
@@ -1545,6 +1670,7 @@ fn extract_scanned_with_layout_with_ops<O: PageFlowOps>(
             layout_used: false,
             rotated_angle: None,
             debug_image: keep_debug.then_some(work_page.image),
+            diagnostics: diag,
         });
     }
 
@@ -1587,11 +1713,13 @@ fn extract_scanned_with_layout_with_ops<O: PageFlowOps>(
             layout_used: false,
             rotated_angle,
             debug_image: keep_debug.then_some(work_page.image),
+            diagnostics: diag,
         });
     }
 
     ctx.check_cancelled()?;
     let layout_res = ops.detect_layout(&work_page.image, ctx)?;
+    diag.record_layout_labels(&layout_res);
     let bordered_grids = detect_bordered_tables_with_scratch(&work_gray, 1, 2, scratch);
     let effective_pics =
         filter_effective_pictures(&layout_res.pictures, work_page.width, work_page.height);
@@ -1612,6 +1740,7 @@ fn extract_scanned_with_layout_with_ops<O: PageFlowOps>(
             &bordered_grids,
             true,
             keep_debug,
+            diag,
             scratch,
             ops,
         );
@@ -1640,62 +1769,84 @@ fn extract_scanned_with_layout_with_ops<O: PageFlowOps>(
         false,
         allow_ocr,
         probe_rot.as_mut(),
+        &mut diag,
         scratch,
     )?;
-    let (fallback_rotated_angle, fallback_debug_image) = if let Some(rot_cw) = detected_rot {
+
+    let mut probe_fallback_override: Option<(Option<i32>, Option<RgbImage>)> = None;
+    if let Some(rot_cw) = detected_rot {
         let probe_can_fallback =
             rotated_initially && (work_page.rotation_angle + rot_cw).rem_euclid(360) != 0;
-        let probe_auto = if probe_can_fallback {
-            AutoLangState::clone_tentative(ctx.auto_state.as_ref())
-        } else {
-            ctx.auto_state.clone()
-        };
+        if !probe_can_fallback {
+            let probe_ctx = ctx.with_auto_state(ctx.auto_state.clone());
+            let probe_outcome = finish_after_probe_rotation_with_ops(
+                work_page, rot_cw, &probe_ctx, keep_debug, scratch, ops,
+            )?;
+            return Ok(probe_outcome);
+        }
+        let probe_auto = AutoLangState::clone_tentative(ctx.auto_state.as_ref());
         let probe_ctx = ctx.with_auto_state(probe_auto.clone());
         let probe_outcome = finish_after_probe_rotation_with_ops(
-            work_page, rot_cw, &probe_ctx, keep_debug, scratch, ops,
+            work_page.clone(),
+            rot_cw,
+            &probe_ctx,
+            keep_debug,
+            scratch,
+            ops,
         )?;
-        if !probe_outcome.tables.is_empty() || !probe_can_fallback {
+        if !probe_outcome.tables.is_empty() {
             AutoLangState::commit_tentative(ctx.auto_state.as_ref(), probe_auto.as_ref());
             return Ok(probe_outcome);
         }
         tentative_auto = probe_auto;
         extracted.clear();
-        (probe_outcome.rotated_angle, probe_outcome.debug_image)
-    } else {
-        let rotated_angle =
-            matches!(work_page.rotation_angle, 90 | 180 | 270).then_some(work_page.rotation_angle);
-        (rotated_angle, keep_debug.then_some(work_page.image))
-    };
+        diag = probe_outcome.diagnostics;
+        probe_fallback_override = Some((probe_outcome.rotated_angle, probe_outcome.debug_image));
+    }
 
     if !extracted.is_empty() {
         AutoLangState::commit_tentative(ctx.auto_state.as_ref(), tentative_auto.as_ref());
+        let (rotated_angle, debug_image) = probe_fallback_override.unwrap_or_else(|| {
+            (
+                matches!(work_page.rotation_angle, 90 | 180 | 270)
+                    .then_some(work_page.rotation_angle),
+                keep_debug.then_some(work_page.image),
+            )
+        });
         return Ok(PageOutcome {
             page_number,
             image_index,
             tables: extracted,
             used_native: false,
             layout_used: true,
-            rotated_angle: fallback_rotated_angle,
-            debug_image: fallback_debug_image,
+            rotated_angle,
+            debug_image,
+            diagnostics: diag,
         });
     }
 
     // If `doc_ori` rotated the page and layout/extraction yielded 0 tables, verify the
-    // original upright 0° page before giving up (recovers sideways-table misrotations).
+    // original upright 0° page first before running zero-table borderless OCR fallback
+    // (avoids wasting OCR on a sideways misrotation when upright 0° has a clean table).
     if rotated_initially
         && extracted.is_empty()
         && let Some(orig_raw) = orig_page_raw.take()
     {
         ctx.check_cancelled()?;
+        let mut rot_diag_snapshot = diag.clone();
+        diag.reset();
         let orig_page = if !already_preprocessed {
             preprocess_page(orig_raw, config)
         } else {
             orig_raw
         };
         let orig_gray = get_page_gray(&orig_page).into_owned();
+        let mut orig_layout_opt: Option<PageLayoutResult> = None;
+        let mut orig_ocr = false;
         if !is_blank_page_gray(&orig_gray) {
             ctx.check_cancelled()?;
             let orig_layout = ops.detect_layout(&orig_page.image, ctx)?;
+            diag.record_layout_labels(&orig_layout);
             let orig_grids = detect_bordered_tables_with_scratch(&orig_gray, 1, 2, scratch);
             let (orig_extracted, orig_any_ocr, _) = ops.extract_regions(
                 &orig_page,
@@ -1706,8 +1857,10 @@ fn extract_scanned_with_layout_with_ops<O: PageFlowOps>(
                 false,
                 allow_ocr,
                 None,
+                &mut diag,
                 scratch,
             )?;
+            orig_ocr = orig_any_ocr;
             if !orig_extracted.is_empty() {
                 return Ok(PageOutcome {
                     page_number,
@@ -1717,24 +1870,140 @@ fn extract_scanned_with_layout_with_ops<O: PageFlowOps>(
                     layout_used: true,
                     rotated_angle: None,
                     debug_image: keep_debug.then_some(orig_page.image),
+                    diagnostics: diag,
                 });
             }
-            if !orig_any_ocr {
+            orig_layout_opt = Some(orig_layout);
+        }
+
+        let mut orig_diag_snapshot = diag.clone();
+        if probe_fallback_override.is_none()
+            && allow_ocr
+            && config.borderless_tables
+            && layout_res.tables.is_empty()
+        {
+            diag = rot_diag_snapshot.clone();
+            let rot_fb_ctx = ctx.with_auto_state(tentative_auto.clone());
+            let rot_fallback = extract_zero_table_borderless_fallback_with_ops(
+                &work_page,
+                &work_gray,
+                &rot_fb_ctx,
+                &layout_res,
+                &mut diag,
+                &PageFlowOcrAdapter(ops),
+            )?;
+            if !rot_fallback.is_empty() {
                 AutoLangState::commit_tentative(ctx.auto_state.as_ref(), tentative_auto.as_ref());
+                let rotated_angle = matches!(work_page.rotation_angle, 90 | 180 | 270)
+                    .then_some(work_page.rotation_angle);
+                return Ok(PageOutcome {
+                    page_number,
+                    image_index,
+                    tables: rot_fallback,
+                    used_native: false,
+                    layout_used: true,
+                    rotated_angle,
+                    debug_image: keep_debug.then_some(work_page.image),
+                    diagnostics: diag,
+                });
             }
-        } else {
+            rot_diag_snapshot = diag.clone();
+        }
+
+        if let Some(ref orig_layout) = orig_layout_opt
+            && allow_ocr
+            && config.borderless_tables
+            && orig_layout.tables.is_empty()
+        {
+            diag = orig_diag_snapshot.clone();
+            let orig_fallback = extract_zero_table_borderless_fallback_with_ops(
+                &orig_page,
+                &orig_gray,
+                ctx,
+                orig_layout,
+                &mut diag,
+                &PageFlowOcrAdapter(ops),
+            )?;
+            orig_ocr |= diag.ocr_invoked;
+            if !orig_fallback.is_empty() {
+                return Ok(PageOutcome {
+                    page_number,
+                    image_index,
+                    tables: orig_fallback,
+                    used_native: false,
+                    layout_used: true,
+                    rotated_angle: None,
+                    debug_image: keep_debug.then_some(orig_page.image),
+                    diagnostics: diag,
+                });
+            }
+            orig_diag_snapshot = diag.clone();
+        }
+
+        let (rotated_angle, debug_image) = if !orig_ocr {
+            diag = rot_diag_snapshot;
             AutoLangState::commit_tentative(ctx.auto_state.as_ref(), tentative_auto.as_ref());
+            probe_fallback_override.unwrap_or_else(|| {
+                (
+                    matches!(work_page.rotation_angle, 90 | 180 | 270)
+                        .then_some(work_page.rotation_angle),
+                    keep_debug.then_some(work_page.image),
+                )
+            })
+        } else {
+            diag = orig_diag_snapshot;
+            (None, keep_debug.then_some(orig_page.image))
+        };
+        return Ok(PageOutcome {
+            page_number,
+            image_index,
+            tables: extracted,
+            used_native: false,
+            layout_used: true,
+            rotated_angle,
+            debug_image,
+            diagnostics: diag,
+        });
+    }
+
+    if allow_ocr && config.borderless_tables && layout_res.tables.is_empty() {
+        let fb_ctx = ctx.with_auto_state(tentative_auto.clone());
+        let fallback_extracted = extract_zero_table_borderless_fallback_with_ops(
+            &work_page,
+            &work_gray,
+            &fb_ctx,
+            &layout_res,
+            &mut diag,
+            &PageFlowOcrAdapter(ops),
+        )?;
+        if !fallback_extracted.is_empty() {
+            AutoLangState::commit_tentative(ctx.auto_state.as_ref(), tentative_auto.as_ref());
+            let rotated_angle = matches!(work_page.rotation_angle, 90 | 180 | 270)
+                .then_some(work_page.rotation_angle);
+            return Ok(PageOutcome {
+                page_number,
+                image_index,
+                tables: fallback_extracted,
+                used_native: false,
+                layout_used: true,
+                rotated_angle,
+                debug_image: keep_debug.then_some(work_page.image),
+                diagnostics: diag,
+            });
         }
     }
 
+    let rotated_angle =
+        matches!(work_page.rotation_angle, 90 | 180 | 270).then_some(work_page.rotation_angle);
     Ok(PageOutcome {
         page_number,
         image_index,
         tables: extracted,
         used_native: false,
         layout_used: true,
-        rotated_angle: fallback_rotated_angle,
-        debug_image: fallback_debug_image,
+        rotated_angle,
+        debug_image: keep_debug.then_some(work_page.image),
+        diagnostics: diag,
     })
 }
 
@@ -1748,13 +2017,15 @@ fn finish_after_probe_rotation_with_ops<O: PageFlowOps>(
 ) -> Result<PageOutcome> {
     ctx.check_cancelled()?;
     let config = ctx.config;
+    let mut diag = PageDiagnostics::default();
     let rot_page = rotate_and_deskew_page(work_page, rot_cw, config)?;
     let rot_gray = get_page_gray(&rot_page).into_owned();
     ctx.check_cancelled()?;
     let rot_layout = ops.detect_layout(&rot_page.image, ctx)?;
+    diag.record_layout_labels(&rot_layout);
     let rot_grids = detect_bordered_tables_with_scratch(&rot_gray, 1, 2, scratch);
     let allow_ocr = config.text_source != TextSourceMode::Native;
-    let (extracted, _, _) = ops.extract_regions(
+    let (mut extracted, _, _) = ops.extract_regions(
         &rot_page,
         &rot_gray,
         ctx,
@@ -1763,8 +2034,20 @@ fn finish_after_probe_rotation_with_ops<O: PageFlowOps>(
         false,
         allow_ocr,
         None,
+        &mut diag,
         scratch,
     )?;
+    if extracted.is_empty() && allow_ocr && config.borderless_tables && rot_layout.tables.is_empty()
+    {
+        extracted = extract_zero_table_borderless_fallback_with_ops(
+            &rot_page,
+            &rot_gray,
+            ctx,
+            &rot_layout,
+            &mut diag,
+            &PageFlowOcrAdapter(ops),
+        )?;
+    }
     let rotated_angle =
         matches!(rot_page.rotation_angle, 90 | 180 | 270).then_some(rot_page.rotation_angle);
     Ok(PageOutcome {
@@ -1775,6 +2058,7 @@ fn finish_after_probe_rotation_with_ops<O: PageFlowOps>(
         layout_used: true,
         rotated_angle,
         debug_image: keep_debug.then_some(rot_page.image),
+        diagnostics: diag,
     })
 }
 
@@ -1786,6 +2070,7 @@ fn run_ocr_orientation_fallback_with_ops<O: PageFlowOps>(
     bordered_grids: &[DetectedGrid],
     layout_used: bool,
     keep_debug: bool,
+    mut diag: PageDiagnostics,
     scratch: &mut BorderedScratch,
     ops: &O,
 ) -> Result<PageOutcome> {
@@ -1803,6 +2088,7 @@ fn run_ocr_orientation_fallback_with_ops<O: PageFlowOps>(
             rotated_angle: matches!(work_page.rotation_angle, 90 | 180 | 270)
                 .then_some(work_page.rotation_angle),
             debug_image: keep_debug.then_some(work_page.image),
+            diagnostics: diag,
         });
     }
 
@@ -1816,15 +2102,17 @@ fn run_ocr_orientation_fallback_with_ops<O: PageFlowOps>(
     };
 
     let mut probe_rot: Option<i32> = None;
-    let lang_cfg = ctx.resolve_effective_lang()?;
-    let tokens = dispatch_selective_ocr(
+    let mut cached_upgrade: Option<(PageImage, f32, f32, f32, f32)> = None;
+    let tokens = invoke_selective_ocr_with_ops(
         &ocr_input_page,
         ctx,
-        &lang_cfg,
         bordered_grids,
         config.borderless_tables,
         None,
         Some(&mut probe_rot),
+        &mut cached_upgrade,
+        &mut diag,
+        &PageFlowOcrAdapter(ops),
     )?;
     if let Some(rot_cw) = probe_rot
         && matches!(rot_cw, 90 | 180 | 270)
@@ -1844,6 +2132,7 @@ fn run_ocr_orientation_fallback_with_ops<O: PageFlowOps>(
             rotated_angle: matches!(work_page.rotation_angle, 90 | 180 | 270)
                 .then_some(work_page.rotation_angle),
             debug_image: keep_debug.then_some(work_page.image),
+            diagnostics: diag,
         });
     }
 
@@ -1877,6 +2166,7 @@ fn run_ocr_orientation_fallback_with_ops<O: PageFlowOps>(
             rotated_angle: matches!(work_page.rotation_angle, 90 | 180 | 270)
                 .then_some(work_page.rotation_angle),
             debug_image: keep_debug.then_some(work_page.image),
+            diagnostics: diag,
         });
     }
 
@@ -1893,7 +2183,13 @@ fn run_ocr_orientation_fallback_with_ops<O: PageFlowOps>(
             track_cell_confidences: true,
             filter_borderless_prose: true,
         };
-        if let Some(tbl) = map_tokens_to_table_with_options(&tokens, grid, &work_page, &opts) {
+        if let Some(tbl) = map_tokens_to_table_with_diagnostics(
+            &tokens,
+            grid,
+            &work_page,
+            &opts,
+            Some(&mut diag.borderless_prose_rejected),
+        ) {
             fallback_tables.push(tbl);
         }
     }
@@ -1907,6 +2203,7 @@ fn run_ocr_orientation_fallback_with_ops<O: PageFlowOps>(
         rotated_angle: matches!(work_page.rotation_angle, 90 | 180 | 270)
             .then_some(work_page.rotation_angle),
         debug_image: keep_debug.then_some(work_page.image),
+        diagnostics: diag,
     })
 }
 
@@ -1955,6 +2252,7 @@ trait LayoutOcrOps {
         work_page: &PageImage,
         ctx: &PipelineContext<'_>,
         grids: &[DetectedGrid],
+        detect_borderless: bool,
         crop_box: Option<RoiRect>,
         orientation_probe: Option<&mut Option<i32>>,
         cached_upgrade: &mut Option<(PageImage, f32, f32, f32, f32)>,
@@ -1969,6 +2267,7 @@ impl LayoutOcrOps for RealLayoutOcrOps {
         work_page: &PageImage,
         ctx: &PipelineContext<'_>,
         grids: &[DetectedGrid],
+        detect_borderless: bool,
         crop_box: Option<RoiRect>,
         orientation_probe: Option<&mut Option<i32>>,
         cached_upgrade: &mut Option<(PageImage, f32, f32, f32, f32)>,
@@ -1979,12 +2278,38 @@ impl LayoutOcrOps for RealLayoutOcrOps {
             ctx,
             &lang_cfg,
             grids,
-            false,
+            detect_borderless,
             crop_box,
             orientation_probe,
             cached_upgrade,
         )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invoke_selective_ocr_with_ops<O: LayoutOcrOps>(
+    work_page: &PageImage,
+    ctx: &PipelineContext<'_>,
+    grids: &[DetectedGrid],
+    detect_borderless: bool,
+    crop_box: Option<RoiRect>,
+    orientation_probe: Option<&mut Option<i32>>,
+    cached_upgrade: &mut Option<(PageImage, f32, f32, f32, f32)>,
+    diag: &mut PageDiagnostics,
+    ops: &O,
+) -> Result<Vec<OcrToken>> {
+    diag.ocr_invoked = true;
+    let tokens = ops.dispatch_selective_ocr(
+        work_page,
+        ctx,
+        grids,
+        detect_borderless,
+        crop_box,
+        orientation_probe,
+        cached_upgrade,
+    )?;
+    diag.ocr_token_count += tokens.len();
+    Ok(tokens)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1995,6 +2320,7 @@ fn run_roi_selective_ocr_with_ops<O: LayoutOcrOps>(
     roi_rect: RoiRect,
     orientation_probe: Option<&mut Option<i32>>,
     cached_upgrade: &mut Option<(PageImage, f32, f32, f32, f32)>,
+    diag: &mut PageDiagnostics,
     ops: &O,
 ) -> Result<(Vec<OcrToken>, Option<i32>)> {
     ctx.check_cancelled()?;
@@ -2028,13 +2354,16 @@ fn run_roi_selective_ocr_with_ops<O: LayoutOcrOps>(
     };
 
     let mut probe_opt = orientation_probe;
-    let tokens = ops.dispatch_selective_ocr(
+    let tokens = invoke_selective_ocr_with_ops(
         work_page,
         ctx,
         ocr_grids,
+        false,
         Some(ocr_crop_box),
         probe_opt.as_deref_mut(),
         cached_upgrade,
+        diag,
+        ops,
     )?;
     let rot_cw = probe_opt
         .as_deref()
@@ -2056,6 +2385,7 @@ fn extract_roi_tables_into(
     vetoed_safe_grids: &[DetectedGrid],
     consumed_grid_indices: &mut HashSet<usize>,
     extracted: &mut Vec<ExtractedTable>,
+    diag: &mut PageDiagnostics,
 ) -> (usize, Vec<DetectedGrid>) {
     if tokens.is_empty() {
         return (0, matched_grids.to_vec());
@@ -2078,7 +2408,13 @@ fn extract_roi_tables_into(
                 track_cell_confidences: !used_native,
                 filter_borderless_prose: true,
             };
-            if let Some(tbl) = map_tokens_to_table_with_options(tokens, grid, work_page, &opts) {
+            if let Some(tbl) = map_tokens_to_table_with_diagnostics(
+                tokens,
+                grid,
+                work_page,
+                &opts,
+                Some(&mut diag.borderless_prose_rejected),
+            ) {
                 extracted.push(tbl);
                 added += 1;
                 mark_overlapping_grids_consumed(grid, vetoed_safe_grids, consumed_grid_indices);
@@ -2104,7 +2440,13 @@ fn extract_roi_tables_into(
                 track_cell_confidences: !used_native,
                 filter_borderless_prose: is_promoted,
             };
-            if let Some(tbl) = map_tokens_to_table_with_options(tokens, bl_grid, work_page, &opts) {
+            if let Some(tbl) = map_tokens_to_table_with_diagnostics(
+                tokens,
+                bl_grid,
+                work_page,
+                &opts,
+                Some(&mut diag.borderless_prose_rejected),
+            ) {
                 extracted.push(tbl);
                 added += 1;
                 mark_overlapping_grids_consumed(bl_grid, vetoed_safe_grids, consumed_grid_indices);
@@ -2112,32 +2454,6 @@ fn extract_roi_tables_into(
         }
     }
     (added, failed_bordered)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn extract_layout_regions_and_grids(
-    work_page: &PageImage,
-    work_gray: &GrayImage,
-    ctx: &PipelineContext<'_>,
-    layout_res: &PageLayoutResult,
-    bordered_grids: &[DetectedGrid],
-    use_native_layer: bool,
-    allow_ocr: bool,
-    orientation_probe: Option<&mut Option<i32>>,
-    scratch: &mut BorderedScratch,
-) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)> {
-    extract_layout_regions_and_grids_with_ops(
-        work_page,
-        work_gray,
-        ctx,
-        layout_res,
-        bordered_grids,
-        use_native_layer,
-        allow_ocr,
-        orientation_probe,
-        scratch,
-        &RealLayoutOcrOps,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2150,6 +2466,7 @@ fn extract_layout_regions_and_grids_with_ops<O: LayoutOcrOps>(
     use_native_layer: bool,
     allow_ocr: bool,
     mut orientation_probe: Option<&mut Option<i32>>,
+    diag: &mut PageDiagnostics,
     scratch: &mut BorderedScratch,
     ocr_ops: &O,
 ) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)> {
@@ -2282,6 +2599,7 @@ fn extract_layout_regions_and_grids_with_ops<O: LayoutOcrOps>(
                 roi_rect,
                 orientation_probe.as_deref_mut(),
                 &mut cached_upgrade,
+                diag,
                 ocr_ops,
             )?;
             any_ocr_ran = true;
@@ -2304,6 +2622,7 @@ fn extract_layout_regions_and_grids_with_ops<O: LayoutOcrOps>(
             &vetoed_safe_grids,
             &mut consumed_grid_indices,
             &mut extracted,
+            diag,
         );
 
         // If an egret-medium Table ROI had partial/malformed native text that failed native
@@ -2341,6 +2660,7 @@ fn extract_layout_regions_and_grids_with_ops<O: LayoutOcrOps>(
                         roi_rect,
                         orientation_probe.as_deref_mut(),
                         &mut cached_upgrade,
+                        diag,
                         ocr_ops,
                     )?;
                     any_ocr_ran = true;
@@ -2359,6 +2679,7 @@ fn extract_layout_regions_and_grids_with_ops<O: LayoutOcrOps>(
                         &vetoed_safe_grids,
                         &mut consumed_grid_indices,
                         &mut extracted,
+                        diag,
                     );
                 }
             }
@@ -2383,9 +2704,13 @@ fn extract_layout_regions_and_grids_with_ops<O: LayoutOcrOps>(
                     track_cell_confidences: false,
                     filter_borderless_prose: true,
                 };
-                if let Some(tbl) =
-                    map_tokens_to_table_with_options(native_tokens, grid, work_page, &opts)
-                {
+                if let Some(tbl) = map_tokens_to_table_with_diagnostics(
+                    native_tokens,
+                    grid,
+                    work_page,
+                    &opts,
+                    Some(&mut diag.borderless_prose_rejected),
+                ) {
                     extracted.push(tbl);
                 }
             }
@@ -2400,13 +2725,16 @@ fn extract_layout_regions_and_grids_with_ops<O: LayoutOcrOps>(
     // Batched selective OCR pass for all unpopulated bordered grids on the page.
     if !pending_bordered_grids.is_empty() {
         ctx.check_cancelled()?;
-        let batched_tokens = ocr_ops.dispatch_selective_ocr(
+        let batched_tokens = invoke_selective_ocr_with_ops(
             work_page,
             ctx,
             &pending_bordered_grids,
+            false,
             None,
             orientation_probe.as_deref_mut(),
             &mut cached_upgrade,
+            diag,
+            ocr_ops,
         )?;
         any_ocr_ran = true;
         if let Some(Some(rot_cw)) = orientation_probe.as_deref()
@@ -2427,9 +2755,13 @@ fn extract_layout_regions_and_grids_with_ops<O: LayoutOcrOps>(
                     track_cell_confidences: true,
                     filter_borderless_prose: true,
                 };
-                if let Some(tbl) =
-                    map_tokens_to_table_with_options(&batched_tokens, grid, work_page, &opts)
-                {
+                if let Some(tbl) = map_tokens_to_table_with_diagnostics(
+                    &batched_tokens,
+                    grid,
+                    work_page,
+                    &opts,
+                    Some(&mut diag.borderless_prose_rejected),
+                ) {
                     extracted.push(tbl);
                 }
             }
@@ -2464,31 +2796,207 @@ fn extract_layout_regions_and_grids_with_ops<O: LayoutOcrOps>(
     Ok((extracted, any_ocr_ran, None))
 }
 
+/// Guarded fallback when primary layout + bordered detection yield 0 tables on a scan/image.
+///
+/// Recovers 2-column receipts/invoices, mobile app lists (`document_index` / stacked cards),
+/// horizontally split `text` columns, and shadowed desk photos while keeping high-confidence
+/// charts, flowcharts, and 2-column wrapped prose at 0 tables.
+fn extract_zero_table_borderless_fallback_with_ops<O: LayoutOcrOps>(
+    work_page: &PageImage,
+    work_gray: &GrayImage,
+    ctx: &PipelineContext<'_>,
+    layout_res: &PageLayoutResult,
+    diag: &mut PageDiagnostics,
+    ocr_ops: &O,
+) -> Result<Vec<ExtractedTable>> {
+    let config = ctx.config;
+    if !config.borderless_tables || !layout_res.tables.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let (page_w, page_h) = (work_page.width, work_page.height);
+    let page_area = (f64::from(page_w) * f64::from(page_h)).max(1.0);
+    let effective_pics = filter_effective_pictures(&layout_res.pictures, page_w, page_h);
+    let has_large_chart_picture = effective_pics.iter().any(|p| {
+        let area = f64::from((p.x2 - p.x1).max(0.0)) * f64::from((p.y2 - p.y1).max(0.0));
+        p.score >= 0.65 && area >= 0.12 * page_area
+    });
+    let has_doc_chart_context = has_large_chart_picture
+        && layout_res
+            .regions
+            .iter()
+            .any(|r| r.label == "caption" || r.label == "section_header");
+    let allow_pic_overlap = !has_doc_chart_context;
+
+    let mut fallback_rois =
+        find_zero_table_fallback_rois(work_gray, layout_res, &effective_pics, allow_pic_overlap);
+
+    // Unified layout-blind fallbacks (identical flow for scanned PDFs and standalone images):
+    // 1. Catch-all full-frame `picture`-only photo (handheld desk photo or Scan-to-PDF).
+    // 2. Sparse-layout missed-body scan (<8% non-picture coverage, <=8 non-picture boxes,
+    //    0 large pictures, 0 tall prose blocks — e.g., aged invoices where only header/footer
+    //    were tagged).
+    // 3. Moderate-confidence `picture` or full-page CC-validated borderless table fallback.
+    if fallback_rois.is_empty() && !has_doc_chart_context {
+        let has_high_chart_pic = effective_pics.iter().any(|p| p.score >= 0.78);
+        if !has_high_chart_pic {
+            let full_reg = LayoutRegion {
+                label: "image".to_owned(),
+                score: 1.0,
+                x1: 0.0,
+                y1: 0.0,
+                x2: page_w as f32,
+                y2: page_h as f32,
+            };
+            let has_full_frame_photo_picture =
+                !layout_res.pictures.is_empty() && effective_pics.is_empty();
+            let non_pic_regions: Vec<&LayoutRegion> = layout_res
+                .regions
+                .iter()
+                .filter(|r| r.label != "picture")
+                .collect();
+            let has_non_picture_region = !non_pic_regions.is_empty();
+            let tall_text_count = non_pic_regions
+                .iter()
+                .filter(|r| r.label == "text" && f64::from(r.y2 - r.y1) >= 0.08 * f64::from(page_h))
+                .count();
+            let non_pic_coverage: f64 = non_pic_regions
+                .iter()
+                .map(|r| f64::from((r.x2 - r.x1).max(0.0)) * f64::from((r.y2 - r.y1).max(0.0)))
+                .sum::<f64>()
+                / page_area;
+            let max_pic_area_ratio = effective_pics
+                .iter()
+                .map(|p| {
+                    (f64::from((p.x2 - p.x1).max(0.0)) * f64::from((p.y2 - p.y1).max(0.0)))
+                        / page_area
+                })
+                .fold(0.0_f64, f64::max);
+            let is_sparse_missed_body = !layout_res.regions.is_empty()
+                && max_pic_area_ratio < 0.08
+                && tall_text_count == 0
+                && non_pic_coverage < 0.08
+                && non_pic_regions.len() <= 8
+                && has_substantial_unlabeled_ink(work_gray, &layout_res.regions, 0.50, 0.08);
+
+            if (has_full_frame_photo_picture && !has_non_picture_region) || is_sparse_missed_body {
+                fallback_rois.push(full_reg);
+            } else {
+                let mut pics_by_score: Vec<&LayoutRegion> = effective_pics.iter().collect();
+                pics_by_score.sort_by(|a, b| b.score.total_cmp(&a.score));
+                for pic in pics_by_score {
+                    let pic_area = f64::from((pic.x2 - pic.x1).max(0.0))
+                        * f64::from((pic.y2 - pic.y1).max(0.0));
+                    if pic_area >= 0.15 * page_area
+                        && region_has_borderless_table_layout(work_gray, pic, 2, true)
+                    {
+                        fallback_rois.push(pic.clone());
+                        break;
+                    }
+                }
+                if fallback_rois.is_empty()
+                    && region_has_borderless_table_layout(work_gray, &full_reg, 2, true)
+                {
+                    fallback_rois.push(full_reg);
+                }
+            }
+        }
+    }
+
+    if fallback_rois.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    diag.zero_table_fallback = true;
+    let pad = (LAYOUT_ROI_MIN_PAD_PX as f64)
+        .max((LAYOUT_ROI_PAD_RATIO * f64::from(page_w.min(page_h))).round()) as u32;
+    let mut cached_upgrade: Option<(PageImage, f32, f32, f32, f32)> = None;
+    let mut extracted: Vec<ExtractedTable> = Vec::new();
+
+    for reg in &fallback_rois {
+        ctx.check_cancelled()?;
+        let Some(roi_rect) = build_padded_roi_rect(reg, pad, page_w, page_h) else {
+            continue;
+        };
+        let (rx1, ry1, rx2, ry2) = roi_rect;
+        let roi_grid = DetectedGrid {
+            x1: rx1,
+            y1: ry1,
+            x2: rx2,
+            y2: ry2,
+            row_bounds: vec![ry1, ry2],
+            col_bounds: vec![rx1, rx2],
+            has_borders: false,
+            cell_merges: Vec::new(),
+        };
+        let roi_tokens = invoke_selective_ocr_with_ops(
+            work_page,
+            ctx,
+            std::slice::from_ref(&roi_grid),
+            false,
+            Some(roi_rect),
+            None,
+            &mut cached_upgrade,
+            diag,
+            ocr_ops,
+        )?;
+        if roi_tokens.len() < 4 {
+            continue;
+        }
+        let mut bl_grids = detect_borderless_tables(&roi_tokens, page_w, page_h, &[]);
+        if bl_grids.is_empty()
+            && reg.label != "image"
+            && reg.label != "code"
+            && let Some(scoped) =
+                build_roi_scoped_table_grid_with_options(work_gray, roi_rect, &roi_tokens, false)
+            && scoped.num_rows() >= 3
+            && scoped.num_cols() >= 2
+        {
+            bl_grids.push(scoped);
+        }
+        let cur_rtl = ctx.resolve_rtl();
+        for bl_grid in &bl_grids {
+            let opts = MapTableOptions {
+                table_idx: extracted.len() + 1,
+                backend_name: "opencv",
+                min_confidence: ctx.min_conf,
+                implicit_rows: config.implicit_rows,
+                rtl: cur_rtl,
+                track_cell_confidences: true,
+                filter_borderless_prose: true,
+            };
+            if let Some(tbl) = map_tokens_to_table_with_diagnostics(
+                &roi_tokens,
+                bl_grid,
+                work_page,
+                &opts,
+                Some(&mut diag.borderless_prose_rejected),
+            ) {
+                extracted.push(tbl);
+            }
+        }
+    }
+
+    if !extracted.is_empty() {
+        extracted.sort_by(|a, b| {
+            let (ya, xa) = a
+                .bbox
+                .map_or((a.table_index_on_page as f32, 0.0), |bb| (bb.y1, bb.x1));
+            let (yb, xb) = b
+                .bbox
+                .map_or((b.table_index_on_page as f32, 0.0), |bb| (bb.y1, bb.x1));
+            ya.total_cmp(&yb).then_with(|| xa.total_cmp(&xb))
+        });
+        for (idx, tbl) in extracted.iter_mut().enumerate() {
+            tbl.table_index_on_page = idx + 1;
+        }
+    }
+    Ok(extracted)
+}
+
 // ============================================================================
 // Selective OCR + Adaptive Det Scaling + Orientation Fallbacks
 // ============================================================================
-
-fn dispatch_selective_ocr(
-    page: &PageImage,
-    ctx: &PipelineContext<'_>,
-    lang_cfg: &ResolvedOcrLanguage,
-    target_grids: &[DetectedGrid],
-    detect_borderless: bool,
-    crop_box: Option<RoiRect>,
-    orientation_probe: Option<&mut Option<i32>>,
-) -> Result<Vec<OcrToken>> {
-    let mut cache = None;
-    dispatch_selective_ocr_with_cache(
-        page,
-        ctx,
-        lang_cfg,
-        target_grids,
-        detect_borderless,
-        crop_box,
-        orientation_probe,
-        &mut cache,
-    )
-}
 
 #[allow(clippy::too_many_arguments)]
 fn dispatch_selective_ocr_with_cache(
@@ -4119,7 +4627,12 @@ fn cluster_y_lines_raw(boxes: &[(u32, u32, u32, u32)]) -> Vec<Vec<(u32, u32, u32
     lines
 }
 
-fn region_has_3col_borderless_layout(gray: &GrayImage, region: &LayoutRegion) -> bool {
+fn region_has_borderless_table_layout(
+    gray: &GrayImage,
+    region: &LayoutRegion,
+    min_cols: usize,
+    require_compact_col: bool,
+) -> bool {
     let (w, h) = gray.dimensions();
     let rx1 = (region.x1.max(0.0) as u32).min(w);
     let ry1 = (region.y1.max(0.0) as u32).min(h);
@@ -4138,7 +4651,10 @@ fn region_has_3col_borderless_layout(gray: &GrayImage, region: &LayoutRegion) ->
     subtract_mask(&mut bw, &h_mask);
     subtract_mask(&mut bw, &v_mask);
 
-    let dil_w = ((f64::from(w) * 0.025).round() as u32).max(12);
+    let dil_base = if min_cols <= 2 { w.min(roi_w) } else { w };
+    let dil_ratio = if min_cols <= 2 { 0.022 } else { 0.025 };
+    let min_dil: u32 = if min_cols <= 2 { 10 } else { 12 };
+    let dil_w = ((f64::from(dil_base) * dil_ratio).round() as u32).max(min_dil);
     let dilated = dilate(&bw, dil_w, 3, KernelShape::Rect);
     let (_, stats) = connected_components_with_stats(&dilated);
     let min_cw = (dil_w / 2).max(10);
@@ -4147,14 +4663,16 @@ fn region_has_3col_borderless_layout(gray: &GrayImage, region: &LayoutRegion) ->
         .filter(|st| (8..=80).contains(&st.height) && st.width >= min_cw && st.area >= 40)
         .map(|st| (st.top, st.top + st.height, st.left, st.left + st.width))
         .collect();
-    if boxes.len() < 9 {
+    if boxes.len() < 3 * min_cols {
         return false;
     }
     boxes.sort_by_key(|a| a.0 + a.1);
 
     let lines = cluster_y_lines_raw(&boxes);
-    let mut multi_lines: Vec<Vec<(u32, u32, u32, u32)>> =
-        lines.into_iter().filter(|ln| ln.len() >= 3).collect();
+    let mut multi_lines: Vec<Vec<(u32, u32, u32, u32)>> = lines
+        .into_iter()
+        .filter(|ln| ln.len() >= min_cols)
+        .collect();
     if multi_lines.len() < 3 {
         return false;
     }
@@ -4191,16 +4709,18 @@ fn region_has_3col_borderless_layout(gray: &GrayImage, region: &LayoutRegion) ->
             });
         }
     }
-    if bands.len() < 3 {
+    if bands.len() < min_cols {
         return false;
     }
 
     let align_tol = (0.02 * f64::from(roi_w)).max(18.0);
-    let mut aligned_band_count = 0usize;
+    let max_band_frac = if min_cols <= 2 { 0.68 } else { 0.45 };
+    let mut aligned_bands: Vec<(usize, f64, f64)> = Vec::new();
+    let mut unaligned_bands: Vec<(usize, f64, f64, Vec<usize>)> = Vec::new();
     let mut row_band_hits: HashMap<usize, HashSet<usize>> = HashMap::new();
 
     for (band_idx, band) in bands.into_iter().enumerate() {
-        if f64::from(band.x2 - band.x1) > 0.45 * f64::from(roi_w) {
+        if f64::from(band.x2 - band.x1) > max_band_frac * f64::from(roi_w) {
             continue;
         }
         let mut by_row: HashMap<usize, (u32, u32)> = HashMap::new();
@@ -4235,18 +4755,105 @@ fn region_has_3col_borderless_layout(gray: &GrayImage, region: &LayoutRegion) ->
             .min(f64::from(max_x2 - min_x2))
             .min(max_cx - min_cx);
         if spread > align_tol {
+            if min_cols <= 2 {
+                unaligned_bands.push((
+                    band_idx,
+                    f64::from(band.x1),
+                    f64::from(band.x2),
+                    by_row.into_keys().collect(),
+                ));
+            }
             continue;
         }
-        aligned_band_count += 1;
+        aligned_bands.push((band_idx, f64::from(band.x1), f64::from(band.x2)));
         for r_idx in by_row.into_keys() {
             row_band_hits.entry(r_idx).or_default().insert(band_idx);
         }
     }
 
-    if aligned_band_count < 3 {
+    // In 2-column forms/invoices, a left label/description column often carries indented or
+    // hanging-indent lines (`spread > align_tol`) opposite a tightly aligned compact value/summary
+    // column across a wide vertical gutter. Accept that anchored pair when >= 3 rows span both.
+    if min_cols <= 2 && aligned_bands.len() == 1 && !unaligned_bands.is_empty() {
+        let (a_idx, ax1, ax2) = aligned_bands[0];
+        let mut best_partner: Option<(usize, f64, f64, Vec<usize>)> = None;
+        for (u_idx, ux1, ux2, u_rows) in unaligned_bands {
+            let content_span = (ax2.max(ux2) - ax1.min(ux1)).max(1.0);
+            let aligned_frac = (ax2 - ax1) / content_span;
+            let gutter = if ux2 <= ax1 {
+                ax1 - ux2
+            } else if ax2 <= ux1 {
+                ux1 - ax2
+            } else {
+                0.0
+            };
+            let min_wide_gutter = (0.08 * content_span).max(32.0);
+            if aligned_frac > 0.30 || gutter < min_wide_gutter {
+                continue;
+            }
+            let shared_rows = u_rows
+                .iter()
+                .filter(|r_idx| {
+                    row_band_hits
+                        .get(r_idx)
+                        .is_some_and(|hits| hits.contains(&a_idx))
+                })
+                .count();
+            if shared_rows >= 3 {
+                best_partner = Some((u_idx, ux1, ux2, u_rows));
+                break;
+            }
+        }
+        if let Some((u_idx, ux1, ux2, u_rows)) = best_partner {
+            aligned_bands.push((u_idx, ux1, ux2));
+            for r_idx in u_rows {
+                row_band_hits.entry(r_idx).or_default().insert(u_idx);
+            }
+        }
+    }
+
+    if aligned_bands.len() < min_cols {
         return false;
     }
-    row_band_hits.values().filter(|s| s.len() >= 3).count() >= 3
+    if row_band_hits
+        .values()
+        .filter(|s| s.len() >= min_cols)
+        .count()
+        < 3
+    {
+        return false;
+    }
+
+    if min_cols <= 2 && require_compact_col {
+        aligned_bands.sort_by(|a, b| a.1.total_cmp(&b.1));
+        // Normalize column widths against ink content span (margin-invariant so wide page/desk
+        // margins cannot make twin 45%/45% prose columns appear falsely compact).
+        let content_span = (aligned_bands.last().expect("aligned_bands non-empty").2
+            - aligned_bands[0].1)
+            .max(1.0);
+        let min_band_frac = aligned_bands
+            .iter()
+            .map(|&(_, bx1, bx2)| (bx2 - bx1) / content_span)
+            .fold(f64::INFINITY, f64::min);
+        // Reject twin wide prose columns; require at least one compact value/numeric/code column
+        // (<= 30% of content span) and a clear column gutter.
+        if min_band_frac > 0.30 {
+            return false;
+        }
+        let min_gutter = (0.03 * content_span).max(16.0);
+        if !aligned_bands
+            .windows(2)
+            .any(|pair| (pair[1].1 - pair[0].2) >= min_gutter)
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn region_has_3col_borderless_layout(gray: &GrayImage, region: &LayoutRegion) -> bool {
+    region_has_borderless_table_layout(gray, region, 3, false)
 }
 
 fn find_promoted_borderless_rois(
@@ -4280,6 +4887,281 @@ fn find_promoted_borderless_rois(
             promoted.push(reg.clone());
         }
     }
+    promoted
+}
+
+fn is_structured_fallback_label(label: &str) -> bool {
+    matches!(
+        label,
+        "document_index" | "form" | "key_value_region" | "code"
+    )
+}
+
+/// Return `true` when most foreground ink on `gray` lies outside every detected layout box.
+///
+/// Distinguishes genuine layout-blind pages (e.g. aged/yellowed scans where the detector only
+/// tagged header/footer and missed the table body) from short memos with mostly blank whitespace.
+fn has_substantial_unlabeled_ink(
+    gray: &GrayImage,
+    regions: &[LayoutRegion],
+    min_unlabeled_fraction: f64,
+    min_active_row_fraction: f64,
+) -> bool {
+    let (w, h) = gray.dimensions();
+    if h < 40 || w < 40 {
+        return false;
+    }
+    let wu = w as usize;
+    let hu = h as usize;
+
+    let mut bin_inv = adaptive_threshold_gaussian_inv(gray, 25, 18);
+    let mx = ((0.03 * f64::from(w)) as usize).max(1).min(wu);
+    let my = ((0.03 * f64::from(h)) as usize).max(1).min(hu);
+    let raw = bin_inv.as_mut();
+
+    // Zero the 4 outer border strips in-place.
+    raw[..my * wu].fill(0);
+    raw[(hu - my) * wu..].fill(0);
+    for y in my..(hu - my) {
+        let row = &mut raw[y * wu..(y + 1) * wu];
+        row[..mx].fill(0);
+        row[wu - mx..].fill(0);
+    }
+
+    let total_ink = raw.iter().filter(|&&v| v != 0).count();
+    let min_total = 400usize.max((0.001 * f64::from(h) * f64::from(w)) as usize);
+    if total_ink < min_total {
+        return false;
+    }
+
+    let pad = 12i64;
+    let wi = wu as i64;
+    let hi = hu as i64;
+    for reg in regions {
+        let x1 = (reg.x1 as i64).saturating_sub(pad).clamp(0, wi) as usize;
+        let y1 = (reg.y1 as i64).saturating_sub(pad).clamp(0, hi) as usize;
+        let x2 = (reg.x2 as i64).saturating_add(pad).clamp(x1 as i64, wi) as usize;
+        let y2 = (reg.y2 as i64).saturating_add(pad).clamp(y1 as i64, hi) as usize;
+        if x2 > x1 && y2 > y1 {
+            for y in y1..y2 {
+                let off = y * wu;
+                raw[off + x1..off + x2].fill(0);
+            }
+        }
+    }
+
+    let min_row_px = 10usize.max((0.015 * f64::from(w)) as usize);
+    let mut unlabeled_ink = 0usize;
+    let mut active_rows = 0usize;
+    for row in raw.chunks_exact(wu) {
+        let cnt = row.iter().filter(|&&v| v != 0).count();
+        unlabeled_ink += cnt;
+        if cnt >= min_row_px {
+            active_rows += 1;
+        }
+    }
+    if (unlabeled_ink as f64 / total_ink as f64) < min_unlabeled_fraction {
+        return false;
+    }
+    (active_rows as f64 / f64::from(h)) >= min_active_row_fraction
+}
+
+/// Find 2+ column borderless candidate ROIs when primary layout found 0 `table` regions.
+fn find_zero_table_fallback_rois(
+    gray: &GrayImage,
+    layout_res: &PageLayoutResult,
+    effective_pictures: &[LayoutRegion],
+    allow_picture_overlap: bool,
+) -> Vec<LayoutRegion> {
+    let (w, h) = gray.dimensions();
+    let page_area = (f64::from(w) * f64::from(h)).max(1.0);
+    let pic_thresh = if allow_picture_overlap { 0.78 } else { 0.55 };
+    let high_pics: Vec<&LayoutRegion> = effective_pictures
+        .iter()
+        .filter(|p| p.score >= pic_thresh)
+        .collect();
+    let tall_text_count = layout_res
+        .regions
+        .iter()
+        .filter(|r| r.label == "text" && f64::from(r.y2 - r.y1) >= 0.08 * f64::from(h))
+        .count();
+
+    let overlaps_any = |cand: &LayoutRegion, others: &[LayoutRegion], thresh: f64| -> bool {
+        others
+            .iter()
+            .any(|other| region_overlap_ratio(cand, other) >= thresh)
+    };
+    let overlaps_any_ref = |cand: &LayoutRegion, others: &[&LayoutRegion], thresh: f64| -> bool {
+        others
+            .iter()
+            .any(|other| region_overlap_ratio(cand, other) >= thresh)
+    };
+
+    let mut promoted: Vec<LayoutRegion> = Vec::new();
+    let mut text_candidates: Vec<&LayoutRegion> = Vec::new();
+
+    // Pass 1: single structured or compact-2-col text/list regions.
+    for reg in &layout_res.regions {
+        let is_structured = is_structured_fallback_label(&reg.label);
+        let is_text_or_list = reg.label == "text" || reg.label == "list_item";
+        if !is_structured && !is_text_or_list {
+            continue;
+        }
+        if overlaps_any(reg, &layout_res.tables, 0.25) || overlaps_any_ref(reg, &high_pics, 0.25) {
+            continue;
+        }
+        if is_text_or_list {
+            text_candidates.push(reg);
+        }
+        let require_compact = !is_structured;
+        let reg_area =
+            f64::from((reg.x2 - reg.x1).max(0.0)) * f64::from((reg.y2 - reg.y1).max(0.0));
+        // Monospaced thermal receipts are frequently labeled `code` by layout models and can have
+        // faint ink that breaks adaptive-threshold CCs; promote large `code` blocks on zero-prose
+        // pages directly so DBNet+Rec + borderless gutter validation decides cleanly.
+        let is_large_receipt_code =
+            reg.label == "code" && tall_text_count == 0 && reg_area >= 0.15 * page_area;
+        if (is_large_receipt_code
+            || region_has_borderless_table_layout(gray, reg, 2, require_compact))
+            && !overlaps_any(reg, &promoted, 0.50)
+        {
+            promoted.push(reg.clone());
+        }
+    }
+
+    // Pass 2: horizontally paired text/list boxes (layout split left & right columns).
+    let mut unclaimed: Vec<&LayoutRegion> = text_candidates
+        .iter()
+        .copied()
+        .filter(|r| !overlaps_any(r, &promoted, 0.35))
+        .collect();
+    if unclaimed.len() >= 2 {
+        unclaimed.sort_by(|a, b| a.x1.total_cmp(&b.x1).then_with(|| a.y1.total_cmp(&b.y1)));
+        let min_pair_gap = (0.015 * f64::from(w)).max(12.0);
+        let mut used_pair_idx: HashSet<usize> = HashSet::new();
+        for (i, left) in unclaimed.iter().enumerate() {
+            if used_pair_idx.contains(&i) {
+                continue;
+            }
+            let lh = f64::from(left.y2 - left.y1).max(1.0);
+            for (j, right) in unclaimed.iter().enumerate().skip(i + 1) {
+                if used_pair_idx.contains(&j) {
+                    continue;
+                }
+                if f64::from(right.x1 - left.x2) < min_pair_gap {
+                    continue;
+                }
+                let rh = f64::from(right.y2 - right.y1).max(1.0);
+                let v_overlap = f64::from((left.y2.min(right.y2) - left.y1.max(right.y1)).max(0.0));
+                if v_overlap < 0.50 * lh.min(rh) {
+                    continue;
+                }
+                let union_reg = LayoutRegion {
+                    label: "text".to_owned(),
+                    score: left.score.min(right.score),
+                    x1: left.x1.min(right.x1),
+                    y1: left.y1.min(right.y1),
+                    x2: left.x2.max(right.x2),
+                    y2: left.y2.max(right.y2),
+                };
+                if overlaps_any_ref(&union_reg, &high_pics, 0.35)
+                    || overlaps_any(&union_reg, &promoted, 0.50)
+                {
+                    continue;
+                }
+                if region_has_borderless_table_layout(gray, &union_reg, 2, true) {
+                    promoted.push(union_reg);
+                    used_pair_idx.insert(i);
+                    used_pair_idx.insert(j);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Pass 3: vertically stacked short row/card text boxes.
+    // Run tight row spacing first (isolates receipt/invoice item rows from header lines above a
+    // blank gap), then wide card spacing on remaining boxes (mobile app expense cards).
+    let mut row_like: Vec<&LayoutRegion> = text_candidates
+        .iter()
+        .copied()
+        .filter(|r| {
+            !overlaps_any(r, &promoted, 0.35)
+                && f64::from(r.y2 - r.y1) <= 0.12 * f64::from(h)
+                && f64::from(r.x2 - r.x1) >= 0.25 * f64::from(w)
+        })
+        .collect();
+    if row_like.len() >= 3 {
+        row_like.sort_by(|a, b| a.y1.total_cmp(&b.y1).then_with(|| a.x1.total_cmp(&b.x1)));
+        let bhs: Vec<f64> = row_like
+            .iter()
+            .map(|r| f64::from(r.y2 - r.y1).max(1.0))
+            .collect();
+        let med_bh = median_f64_slice(&bhs);
+        let tight_v_gap = (1.0 * med_bh).max(0.03 * f64::from(h));
+        let wide_v_gap = 140.0_f64.max(4.0 * med_bh).max(0.08 * f64::from(h));
+
+        let promote_row_stacks =
+            |boxes: &[&LayoutRegion], v_gap_limit: f64, promoted: &mut Vec<LayoutRegion>| {
+                let mut stacks: Vec<Vec<&LayoutRegion>> = Vec::new();
+                for &bx in boxes {
+                    let bw = f64::from(bx.x2 - bx.x1).max(1.0);
+                    let mut placed = false;
+                    for stack in &mut stacks {
+                        let prev = *stack.last().expect("stack non-empty");
+                        let pw = f64::from(prev.x2 - prev.x1).max(1.0);
+                        let h_ov = f64::from((prev.x2.min(bx.x2) - prev.x1.max(bx.x1)).max(0.0));
+                        let v_gap = f64::from(bx.y1 - prev.y2);
+                        if h_ov >= 0.50 * pw.min(bw)
+                            && v_gap >= -0.5 * med_bh
+                            && v_gap <= v_gap_limit
+                        {
+                            stack.push(bx);
+                            placed = true;
+                            break;
+                        }
+                    }
+                    if !placed {
+                        stacks.push(vec![bx]);
+                    }
+                }
+                for stack in stacks {
+                    if stack.len() < 3 {
+                        continue;
+                    }
+                    let mean_score = (stack.iter().map(|r| f64::from(r.score)).sum::<f64>()
+                        / stack.len() as f64) as f32;
+                    let stack_reg = LayoutRegion {
+                        label: "text".to_owned(),
+                        score: mean_score,
+                        x1: stack.iter().map(|r| r.x1).fold(f32::INFINITY, f32::min),
+                        y1: stack.iter().map(|r| r.y1).fold(f32::INFINITY, f32::min),
+                        x2: stack.iter().map(|r| r.x2).fold(f32::NEG_INFINITY, f32::max),
+                        y2: stack.iter().map(|r| r.y2).fold(f32::NEG_INFINITY, f32::max),
+                    };
+                    if overlaps_any_ref(&stack_reg, &high_pics, 0.35)
+                        || overlaps_any(&stack_reg, promoted, 0.50)
+                    {
+                        continue;
+                    }
+                    if region_has_borderless_table_layout(gray, &stack_reg, 2, true) {
+                        promoted.push(stack_reg);
+                    }
+                }
+            };
+
+        promote_row_stacks(&row_like, tight_v_gap, &mut promoted);
+        let remaining_rows: Vec<&LayoutRegion> = row_like
+            .iter()
+            .copied()
+            .filter(|r| !overlaps_any(r, &promoted, 0.35))
+            .collect();
+        if remaining_rows.len() >= 3 && wide_v_gap > tight_v_gap {
+            promote_row_stacks(&remaining_rows, wide_v_gap, &mut promoted);
+        }
+    }
+
+    promoted.sort_by(|a, b| a.y1.total_cmp(&b.y1).then_with(|| a.x1.total_cmp(&b.x1)));
     promoted
 }
 
@@ -5198,6 +6080,7 @@ mod tests {
                             layout_used: false,
                             rotated_angle: None,
                             debug_image: None,
+                            diagnostics: PageDiagnostics::default(),
                         })
                     },
                 )
@@ -5229,6 +6112,7 @@ mod tests {
             layout_used: false,
             rotated_angle: None,
             debug_image: None,
+            diagnostics: PageDiagnostics::default(),
         })
         .unwrap();
 
@@ -5393,6 +6277,7 @@ mod tests {
                 _use_native_layer: bool,
                 _allow_ocr: bool,
                 _orientation_probe: Option<&mut Option<i32>>,
+                _diag: &mut PageDiagnostics,
                 _scratch: &mut BorderedScratch,
             ) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)> {
                 let auto = ctx.auto_state.as_ref().expect("auto_state must be present");
@@ -5546,6 +6431,7 @@ mod tests {
                 _use_native_layer: bool,
                 _allow_ocr: bool,
                 _orientation_probe: Option<&mut Option<i32>>,
+                _diag: &mut PageDiagnostics,
                 _scratch: &mut BorderedScratch,
             ) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)> {
                 assert_eq!(work_page.rotation_angle, 270);
@@ -5630,6 +6516,7 @@ mod tests {
                 _use_native_layer: bool,
                 _allow_ocr: bool,
                 orientation_probe: Option<&mut Option<i32>>,
+                _diag: &mut PageDiagnostics,
                 _scratch: &mut BorderedScratch,
             ) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)> {
                 let auto = ctx.auto_state.as_ref().unwrap();
@@ -5743,6 +6630,7 @@ mod tests {
                 _use_native_layer: bool,
                 _allow_ocr: bool,
                 _orientation_probe: Option<&mut Option<i32>>,
+                _diag: &mut PageDiagnostics,
                 _scratch: &mut BorderedScratch,
             ) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)> {
                 let auto = ctx.auto_state.as_ref().unwrap();
@@ -5849,6 +6737,7 @@ mod tests {
                 _use_native_layer: bool,
                 _allow_ocr: bool,
                 _orientation_probe: Option<&mut Option<i32>>,
+                _diag: &mut PageDiagnostics,
                 _scratch: &mut BorderedScratch,
             ) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)> {
                 Ok((Vec::new(), false, None))
@@ -5927,6 +6816,7 @@ mod tests {
                     layout_used: false,
                     rotated_angle: None,
                     debug_image: None,
+                    diagnostics: PageDiagnostics::default(),
                 })
             },
         )
@@ -5970,6 +6860,7 @@ mod tests {
                 _use_native_layer: bool,
                 _allow_ocr: bool,
                 orientation_probe: Option<&mut Option<i32>>,
+                _diag: &mut PageDiagnostics,
                 _scratch: &mut BorderedScratch,
             ) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)> {
                 self.seen_probe_enabled
@@ -6114,6 +7005,7 @@ mod tests {
                 use_native_layer: bool,
                 allow_ocr: bool,
                 orientation_probe: Option<&mut Option<i32>>,
+                diag: &mut PageDiagnostics,
                 scratch: &mut BorderedScratch,
             ) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)> {
                 RealPageFlowOps.extract_regions(
@@ -6125,6 +7017,7 @@ mod tests {
                     use_native_layer,
                     allow_ocr,
                     orientation_probe,
+                    diag,
                     scratch,
                 )
             }
@@ -6294,6 +7187,7 @@ mod tests {
                 _work_page: &PageImage,
                 ctx: &PipelineContext<'_>,
                 grids: &[DetectedGrid],
+                _detect_borderless: bool,
                 crop_box: Option<RoiRect>,
                 _orientation_probe: Option<&mut Option<i32>>,
                 _cached_upgrade: &mut Option<(PageImage, f32, f32, f32, f32)>,
@@ -6406,6 +7300,7 @@ mod tests {
             true,
             true,
             None,
+            &mut PageDiagnostics::default(),
             &mut scratch,
             &stub,
         )
@@ -6434,6 +7329,7 @@ mod tests {
             true,
             false,
             None,
+            &mut PageDiagnostics::default(),
             &mut scratch,
             &stub,
         )
@@ -6460,6 +7356,7 @@ mod tests {
             true,
             true,
             None,
+            &mut PageDiagnostics::default(),
             &mut scratch,
             &stub,
         )
@@ -6571,6 +7468,7 @@ mod tests {
             true,
             true,
             None,
+            &mut PageDiagnostics::default(),
             &mut scratch,
             &stub,
         )
@@ -6647,6 +7545,7 @@ mod tests {
             true,
             true,
             None,
+            &mut PageDiagnostics::default(),
             &mut scratch,
             &stub_multi,
         )
@@ -6734,6 +7633,7 @@ mod tests {
             true,
             true,
             None,
+            &mut PageDiagnostics::default(),
             &mut scratch,
             &stub_rtl,
         )
@@ -6792,6 +7692,7 @@ mod tests {
             true,
             true,
             None,
+            &mut PageDiagnostics::default(),
             &mut scratch,
             &stub,
         )
@@ -6799,5 +7700,889 @@ mod tests {
         assert!(!promo_ocr);
         assert!(ocr_crops.lock().unwrap().is_empty());
         assert!(promo_tbls.is_empty());
+    }
+
+    fn draw_stroke_row(gray: &mut GrayImage, y: u32, h: u32, x_start: u32, x_end: u32) {
+        let mut gx = x_start;
+        while gx < x_end {
+            for py in y..(y + h).min(gray.height()) {
+                for px in gx..(gx + 6).min(x_end).min(gray.width()) {
+                    gray.put_pixel(px, py, image::Luma([30]));
+                }
+            }
+            gx += 12;
+        }
+    }
+
+    #[test]
+    fn promoted_borderless_rois_supports_document_index_2col_and_paired_text() {
+        // 1. Clean 2-col document_index (label + right-aligned price) -> promoted.
+        let mut gray_idx = GrayImage::from_pixel(900, 600, image::Luma([255]));
+        for r in 0..5u32 {
+            let y = 80 + r * 80;
+            draw_stroke_row(&mut gray_idx, y, 20, 70, 290);
+            draw_stroke_row(&mut gray_idx, y, 20, 680, 785);
+        }
+        let doc_idx_reg = LayoutRegion {
+            label: "document_index".to_owned(),
+            score: 0.56,
+            x1: 40.0,
+            y1: 50.0,
+            x2: 840.0,
+            y2: 520.0,
+        };
+        let lr_idx = PageLayoutResult {
+            regions: vec![doc_idx_reg],
+            tables: Vec::new(),
+            pictures: Vec::new(),
+            captions: Vec::new(),
+        };
+        let promoted_idx = find_zero_table_fallback_rois(&gray_idx, &lr_idx, &[], false);
+        assert_eq!(promoted_idx.len(), 1);
+
+        // 2. Compact 2-col invoice inside a single text region -> promoted.
+        let text_reg = LayoutRegion {
+            label: "text".to_owned(),
+            score: 0.80,
+            x1: 40.0,
+            y1: 50.0,
+            x2: 840.0,
+            y2: 520.0,
+        };
+        let lr_txt = PageLayoutResult {
+            regions: vec![text_reg],
+            tables: Vec::new(),
+            pictures: Vec::new(),
+            captions: Vec::new(),
+        };
+        let promoted_txt = find_zero_table_fallback_rois(&gray_idx, &lr_txt, &[], false);
+        assert_eq!(promoted_txt.len(), 1);
+
+        // 3. Horizontally paired left/right text regions (split 2-col table) -> union ROI promoted.
+        let left_reg = LayoutRegion {
+            label: "text".to_owned(),
+            score: 0.58,
+            x1: 50.0,
+            y1: 60.0,
+            x2: 340.0,
+            y2: 500.0,
+        };
+        let right_reg = LayoutRegion {
+            label: "text".to_owned(),
+            score: 0.52,
+            x1: 640.0,
+            y1: 60.0,
+            x2: 820.0,
+            y2: 500.0,
+        };
+        let lr_pair = PageLayoutResult {
+            regions: vec![left_reg, right_reg],
+            tables: Vec::new(),
+            pictures: Vec::new(),
+            captions: Vec::new(),
+        };
+        let promoted_pair = find_zero_table_fallback_rois(&gray_idx, &lr_pair, &[], false);
+        assert_eq!(promoted_pair.len(), 1);
+        assert!(promoted_pair[0].x1 <= 50.0 && promoted_pair[0].x2 >= 820.0);
+
+        // 4. Wide 2-col prose (two ~45% width columns with dense wrapped text) -> NOT promoted.
+        let mut gray_prose = GrayImage::from_pixel(900, 600, image::Luma([255]));
+        for r in 0..8u32 {
+            let y = 60 + r * 50;
+            draw_stroke_row(&mut gray_prose, y, 18, 40, 415);
+            draw_stroke_row(&mut gray_prose, y, 18, 465, 845);
+        }
+        let prose_left = LayoutRegion {
+            label: "text".to_owned(),
+            score: 0.95,
+            x1: 35.0,
+            y1: 50.0,
+            x2: 420.0,
+            y2: 500.0,
+        };
+        let prose_right = LayoutRegion {
+            label: "text".to_owned(),
+            score: 0.95,
+            x1: 460.0,
+            y1: 50.0,
+            x2: 850.0,
+            y2: 500.0,
+        };
+        let lr_prose = PageLayoutResult {
+            regions: vec![prose_left, prose_right],
+            tables: Vec::new(),
+            pictures: Vec::new(),
+            captions: Vec::new(),
+        };
+        assert!(find_zero_table_fallback_rois(&gray_prose, &lr_prose, &[], false).is_empty());
+    }
+
+    #[test]
+    fn zero_table_fallback_promotes_tight_row_stack_and_large_code_roi() {
+        // 1. Two wide header lines (y=200..285) separated by a 60px blank gap from 4 tight item
+        //    rows (y=345..520, v_gap=10px) with compact right-aligned prices -> tight stack promoted.
+        let mut gray_receipt = GrayImage::from_pixel(1000, 900, image::Luma([255]));
+        for y in [205u32, 250] {
+            draw_stroke_row(&mut gray_receipt, y, 20, 120, 460);
+            draw_stroke_row(&mut gray_receipt, y, 20, 520, 880);
+        }
+        for y in [350u32, 395, 440, 485] {
+            draw_stroke_row(&mut gray_receipt, y, 20, 130, 440);
+            draw_stroke_row(&mut gray_receipt, y, 20, 770, 860);
+        }
+        let regions = vec![
+            LayoutRegion {
+                label: "text".to_owned(),
+                score: 0.65,
+                x1: 110.0,
+                y1: 200.0,
+                x2: 890.0,
+                y2: 235.0,
+            },
+            LayoutRegion {
+                label: "text".to_owned(),
+                score: 0.65,
+                x1: 110.0,
+                y1: 245.0,
+                x2: 890.0,
+                y2: 280.0,
+            },
+            LayoutRegion {
+                label: "text".to_owned(),
+                score: 0.72,
+                x1: 120.0,
+                y1: 345.0,
+                x2: 880.0,
+                y2: 380.0,
+            },
+            LayoutRegion {
+                label: "text".to_owned(),
+                score: 0.74,
+                x1: 120.0,
+                y1: 390.0,
+                x2: 880.0,
+                y2: 425.0,
+            },
+            LayoutRegion {
+                label: "text".to_owned(),
+                score: 0.76,
+                x1: 120.0,
+                y1: 435.0,
+                x2: 880.0,
+                y2: 470.0,
+            },
+            LayoutRegion {
+                label: "text".to_owned(),
+                score: 0.78,
+                x1: 120.0,
+                y1: 480.0,
+                x2: 880.0,
+                y2: 515.0,
+            },
+        ];
+        let promoted = find_zero_table_fallback_rois(
+            &gray_receipt,
+            &PageLayoutResult {
+                regions,
+                tables: Vec::new(),
+                pictures: Vec::new(),
+                captions: Vec::new(),
+            },
+            &[],
+            false,
+        );
+        assert_eq!(promoted.len(), 1);
+        assert!(promoted[0].y1 >= 340.0);
+        assert!(promoted[0].y2 <= 525.0);
+
+        // 2. Large monospaced 'code' region on a zero-prose page -> promoted even when faint.
+        let gray_faint = GrayImage::from_pixel(800, 1000, image::Luma([255]));
+        let code_reg = LayoutRegion {
+            label: "code".to_owned(),
+            score: 0.65,
+            x1: 60.0,
+            y1: 100.0,
+            x2: 740.0,
+            y2: 900.0,
+        };
+        let hdr_reg = LayoutRegion {
+            label: "section_header".to_owned(),
+            score: 0.55,
+            x1: 260.0,
+            y1: 95.0,
+            x2: 500.0,
+            y2: 140.0,
+        };
+        let promoted_code = find_zero_table_fallback_rois(
+            &gray_faint,
+            &PageLayoutResult {
+                regions: vec![code_reg, hdr_reg],
+                tables: Vec::new(),
+                pictures: Vec::new(),
+                captions: Vec::new(),
+            },
+            &[],
+            false,
+        );
+        assert_eq!(promoted_code.len(), 1);
+        assert_eq!(promoted_code[0].label, "code");
+    }
+
+    #[test]
+    fn sparse_layout_body_fallback_recovers_scanned_pdf_and_blocks_charts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MockFlowOps<'a> {
+            layout: PageLayoutResult,
+            ocr_calls: &'a AtomicUsize,
+            tokens: Vec<OcrToken>,
+        }
+        impl PageFlowOps for MockFlowOps<'_> {
+            fn predict_orientation(
+                &self,
+                _rgb: &RgbImage,
+                _ctx: &PipelineContext<'_>,
+            ) -> Result<OrientationPrediction> {
+                Ok(OrientationPrediction {
+                    angle_deg: 0,
+                    rotate_cw_to_upright: 0,
+                    confidence: 0.99,
+                })
+            }
+            fn detect_layout(
+                &self,
+                _rgb: &RgbImage,
+                _ctx: &PipelineContext<'_>,
+            ) -> Result<PageLayoutResult> {
+                Ok(self.layout.clone())
+            }
+            fn dispatch_selective_ocr(
+                &self,
+                _work_page: &PageImage,
+                _ctx: &PipelineContext<'_>,
+                _grids: &[DetectedGrid],
+                _detect_borderless: bool,
+                _crop_box: Option<RoiRect>,
+                _orientation_probe: Option<&mut Option<i32>>,
+                _cached_upgrade: &mut Option<(PageImage, f32, f32, f32, f32)>,
+            ) -> Result<Vec<OcrToken>> {
+                self.ocr_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.tokens.clone())
+            }
+            fn extract_regions(
+                &self,
+                work_page: &PageImage,
+                work_gray: &GrayImage,
+                ctx: &PipelineContext<'_>,
+                layout_res: &PageLayoutResult,
+                bordered_grids: &[DetectedGrid],
+                use_native_layer: bool,
+                allow_ocr: bool,
+                orientation_probe: Option<&mut Option<i32>>,
+                diag: &mut PageDiagnostics,
+                scratch: &mut BorderedScratch,
+            ) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)> {
+                extract_layout_regions_and_grids_with_ops(
+                    work_page,
+                    work_gray,
+                    ctx,
+                    layout_res,
+                    bordered_grids,
+                    use_native_layer,
+                    allow_ocr,
+                    orientation_probe,
+                    diag,
+                    scratch,
+                    &PageFlowOcrAdapter(self),
+                )
+            }
+        }
+
+        let draw_ink_rgb = |w: u32, h: u32, rects: &[(u32, u32, u32, u32)]| -> RgbImage {
+            let mut img = RgbImage::from_pixel(w, h, image::Rgb([255, 255, 255]));
+            for &(x1, y1, x2, y2) in rects {
+                let mut y = y1;
+                while y + 14 <= y2 {
+                    let mut x = x1;
+                    while x + 8 <= x2 {
+                        for py in y..(y + 12).min(h) {
+                            for px in x..(x + 5).min(w) {
+                                img.put_pixel(px, py, image::Rgb([20, 20, 20]));
+                            }
+                        }
+                        x += 12;
+                    }
+                    y += 20;
+                }
+            }
+            img
+        };
+
+        let hdr_reg = LayoutRegion {
+            label: "section_header".to_owned(),
+            score: 0.60,
+            x1: 60.0,
+            y1: 40.0,
+            x2: 320.0,
+            y2: 85.0,
+        };
+        let ftr_reg = LayoutRegion {
+            label: "page_footer".to_owned(),
+            score: 0.70,
+            x1: 300.0,
+            y1: 940.0,
+            x2: 520.0,
+            y2: 970.0,
+        };
+        let sparse_layout = PageLayoutResult {
+            regions: vec![hdr_reg.clone(), ftr_reg],
+            tables: Vec::new(),
+            pictures: Vec::new(),
+            captions: Vec::new(),
+        };
+        let sample_tokens = vec![
+            OcrToken::new("Item", 80.0, 260.0, 180.0, 288.0),
+            OcrToken::new("Price", 580.0, 260.0, 690.0, 288.0),
+            OcrToken::new("Velour", 80.0, 320.0, 200.0, 348.0),
+            OcrToken::new("164.50", 580.0, 320.0, 695.0, 348.0),
+            OcrToken::new("Seide", 80.0, 380.0, 190.0, 408.0),
+            OcrToken::new("291.60", 580.0, 380.0, 695.0, 408.0),
+        ];
+
+        let cfg = ExtractionConfig {
+            device: DeviceMode::Cpu,
+            layout: LayoutMode::Auto,
+            borderless_tables: true,
+            auto_rotate: false,
+            deskew: false,
+            workers: 1,
+            ..Default::default()
+        };
+        let acc_wrap = cpu_acc_wrap();
+        let ctx = make_cpu_ctx(&cfg, &acc_wrap, None, None);
+        let mut scratch = BorderedScratch::default();
+
+        // Case A: Scanned PDF page with substantial unlabeled body ink -> fallback runs OCR.
+        let ocr_calls = AtomicUsize::new(0);
+        let scan_img = draw_ink_rgb(800, 1000, &[(80, 260, 700, 420)]);
+        let scan_page = PageImage::new(1, 0, scan_img.clone(), PageSourceMode::Render);
+        let ops_sparse = MockFlowOps {
+            layout: sparse_layout.clone(),
+            ocr_calls: &ocr_calls,
+            tokens: sample_tokens.clone(),
+        };
+        let out_scan =
+            process_page_with_ops(scan_page, &ctx, false, &mut scratch, &ops_sparse).unwrap();
+        assert_eq!(ocr_calls.load(Ordering::SeqCst), 1);
+        assert!(out_scan.diagnostics.ocr_invoked);
+        assert!(out_scan.diagnostics.zero_table_fallback);
+        assert_eq!(out_scan.tables.len(), 1);
+        assert_eq!(
+            out_scan.tables[0].rows,
+            vec![
+                vec!["Item", "Price"],
+                vec!["Velour", "164.50"],
+                vec!["Seide", "291.60"],
+            ]
+        );
+
+        // Guardrail B: short memo with ink only inside header/footer boxes -> 0 OCR calls.
+        ocr_calls.store(0, Ordering::SeqCst);
+        let memo_img = draw_ink_rgb(800, 1000, &[(65, 45, 315, 80), (305, 945, 515, 965)]);
+        let memo_page = PageImage::new(1, 0, memo_img, PageSourceMode::Render);
+        let out_memo =
+            process_page_with_ops(memo_page, &ctx, false, &mut scratch, &ops_sparse).unwrap();
+        assert_eq!(ocr_calls.load(Ordering::SeqCst), 0);
+        assert!(!out_memo.diagnostics.ocr_invoked);
+        assert!(out_memo.tables.is_empty());
+
+        // Guardrail C: confirmed chart page (large picture score >= 0.65 + section_header) -> 0 OCR calls.
+        ocr_calls.store(0, Ordering::SeqCst);
+        let chart_pic = LayoutRegion {
+            label: "picture".to_owned(),
+            score: 0.85,
+            x1: 100.0,
+            y1: 200.0,
+            x2: 700.0,
+            y2: 650.0,
+        };
+        let ops_chart = MockFlowOps {
+            layout: PageLayoutResult {
+                regions: vec![hdr_reg, chart_pic.clone()],
+                tables: Vec::new(),
+                pictures: vec![chart_pic],
+                captions: Vec::new(),
+            },
+            ocr_calls: &ocr_calls,
+            tokens: sample_tokens,
+        };
+        let chart_page = PageImage::new(1, 0, scan_img, PageSourceMode::Render);
+        let out_chart =
+            process_page_with_ops(chart_page, &ctx, false, &mut scratch, &ops_chart).unwrap();
+        assert_eq!(ocr_calls.load(Ordering::SeqCst), 0);
+        assert!(!out_chart.diagnostics.ocr_invoked);
+        assert!(out_chart.tables.is_empty());
+    }
+
+    #[test]
+    fn compact_col_check_is_margin_invariant_and_probe_rotation_runs_zero_table_fallback() {
+        // 1. Twin equal 45%/45% prose columns centered inside wide desk margins (25% each side)
+        //    must still be rejected by require_compact_col=true.
+        let mut gray_wide_margin_prose = GrayImage::from_pixel(1200, 600, image::Luma([255]));
+        for r in 0..6u32 {
+            let y = 80 + r * 65;
+            draw_stroke_row(&mut gray_wide_margin_prose, y, 18, 300, 560);
+            draw_stroke_row(&mut gray_wide_margin_prose, y, 18, 640, 900);
+        }
+        let full_page_reg = LayoutRegion {
+            label: "image".to_owned(),
+            score: 1.0,
+            x1: 0.0,
+            y1: 0.0,
+            x2: 1200.0,
+            y2: 600.0,
+        };
+        assert!(!region_has_borderless_table_layout(
+            &gray_wide_margin_prose,
+            &full_page_reg,
+            2,
+            true
+        ));
+
+        // 1b. Hanging-indent left label column (spread > align_tol) paired with a razor-sharp
+        //     compact right summary column across a wide gutter -> accepted; wide right column -> rejected.
+        let mut gray_indented_form = GrayImage::from_pixel(1080, 300, image::Luma([255]));
+        draw_stroke_row(&mut gray_indented_form, 40, 16, 207, 347);
+        draw_stroke_row(&mut gray_indented_form, 40, 16, 642, 728);
+        draw_stroke_row(&mut gray_indented_form, 80, 16, 140, 471);
+        draw_stroke_row(&mut gray_indented_form, 80, 16, 642, 795);
+        draw_stroke_row(&mut gray_indented_form, 120, 16, 252, 505);
+        draw_stroke_row(&mut gray_indented_form, 120, 16, 643, 752);
+        let indented_reg = LayoutRegion {
+            label: "text".to_owned(),
+            score: 0.77,
+            x1: 140.0,
+            y1: 30.0,
+            x2: 795.0,
+            y2: 160.0,
+        };
+        assert!(region_has_borderless_table_layout(
+            &gray_indented_form,
+            &indented_reg,
+            2,
+            true
+        ));
+
+        let mut gray_indented_wide_prose = GrayImage::from_pixel(1080, 300, image::Luma([255]));
+        draw_stroke_row(&mut gray_indented_wide_prose, 40, 16, 190, 420);
+        draw_stroke_row(&mut gray_indented_wide_prose, 40, 16, 540, 860);
+        draw_stroke_row(&mut gray_indented_wide_prose, 80, 16, 140, 440);
+        draw_stroke_row(&mut gray_indented_wide_prose, 80, 16, 540, 870);
+        draw_stroke_row(&mut gray_indented_wide_prose, 120, 16, 230, 450);
+        draw_stroke_row(&mut gray_indented_wide_prose, 120, 16, 540, 865);
+        let wide_indented_reg = LayoutRegion {
+            label: "text".to_owned(),
+            score: 0.77,
+            x1: 130.0,
+            y1: 30.0,
+            x2: 880.0,
+            y2: 160.0,
+        };
+        assert!(!region_has_borderless_table_layout(
+            &gray_indented_wide_prose,
+            &wide_indented_reg,
+            2,
+            true
+        ));
+
+        // 2. Low-confidence doc_ori -> OCR orientation probe rotates 90° CW -> upright layout tags
+        //    receipt as `code` (0 `table` regions) -> zero-table fallback extracts the table
+        //    and resets discarded sideways diagnostics cleanly.
+        struct RotateAwareOps;
+        impl PageFlowOps for RotateAwareOps {
+            fn predict_orientation(
+                &self,
+                _rgb: &RgbImage,
+                _ctx: &PipelineContext<'_>,
+            ) -> Result<OrientationPrediction> {
+                Ok(OrientationPrediction {
+                    angle_deg: 0,
+                    rotate_cw_to_upright: 0,
+                    confidence: 0.42,
+                })
+            }
+            fn detect_layout(
+                &self,
+                rgb: &RgbImage,
+                _ctx: &PipelineContext<'_>,
+            ) -> Result<PageLayoutResult> {
+                let (w, h) = rgb.dimensions();
+                if w > h {
+                    let hdr = LayoutRegion {
+                        label: "section_header".to_owned(),
+                        score: 0.55,
+                        x1: 50.0,
+                        y1: 50.0,
+                        x2: 260.0,
+                        y2: 95.0,
+                    };
+                    return Ok(PageLayoutResult {
+                        regions: vec![hdr],
+                        tables: Vec::new(),
+                        pictures: Vec::new(),
+                        captions: Vec::new(),
+                    });
+                }
+                let code = LayoutRegion {
+                    label: "code".to_owned(),
+                    score: 0.68,
+                    x1: 60.0,
+                    y1: 100.0,
+                    x2: 740.0,
+                    y2: 880.0,
+                };
+                Ok(PageLayoutResult {
+                    regions: vec![code],
+                    tables: Vec::new(),
+                    pictures: Vec::new(),
+                    captions: Vec::new(),
+                })
+            }
+            fn dispatch_selective_ocr(
+                &self,
+                work_page: &PageImage,
+                _ctx: &PipelineContext<'_>,
+                _grids: &[DetectedGrid],
+                _detect_borderless: bool,
+                _crop_box: Option<RoiRect>,
+                orientation_probe: Option<&mut Option<i32>>,
+                _cached_upgrade: &mut Option<(PageImage, f32, f32, f32, f32)>,
+            ) -> Result<Vec<OcrToken>> {
+                if let Some(slot) = orientation_probe
+                    && work_page.width > work_page.height
+                {
+                    *slot = Some(90);
+                    return Ok(vec![OcrToken::new("sideways", 100.0, 100.0, 200.0, 140.0)]);
+                }
+                Ok(vec![
+                    OcrToken::new("Item", 90.0, 180.0, 190.0, 210.0),
+                    OcrToken::new("Price", 560.0, 180.0, 680.0, 210.0),
+                    OcrToken::new("Coffee", 90.0, 240.0, 220.0, 270.0),
+                    OcrToken::new("4.50", 575.0, 240.0, 680.0, 270.0),
+                    OcrToken::new("Tea", 90.0, 300.0, 180.0, 330.0),
+                    OcrToken::new("3.00", 575.0, 300.0, 680.0, 330.0),
+                ])
+            }
+            fn extract_regions(
+                &self,
+                work_page: &PageImage,
+                work_gray: &GrayImage,
+                ctx: &PipelineContext<'_>,
+                layout_res: &PageLayoutResult,
+                bordered_grids: &[DetectedGrid],
+                use_native_layer: bool,
+                allow_ocr: bool,
+                orientation_probe: Option<&mut Option<i32>>,
+                diag: &mut PageDiagnostics,
+                scratch: &mut BorderedScratch,
+            ) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)> {
+                extract_layout_regions_and_grids_with_ops(
+                    work_page,
+                    work_gray,
+                    ctx,
+                    layout_res,
+                    bordered_grids,
+                    use_native_layer,
+                    allow_ocr,
+                    orientation_probe,
+                    diag,
+                    scratch,
+                    &PageFlowOcrAdapter(self),
+                )
+            }
+        }
+
+        let cfg = ExtractionConfig {
+            device: DeviceMode::Cpu,
+            layout: LayoutMode::Auto,
+            borderless_tables: true,
+            auto_rotate: true,
+            deskew: false,
+            workers: 1,
+            ..Default::default()
+        };
+        let acc_wrap = cpu_acc_wrap();
+        let ctx = make_cpu_ctx(&cfg, &acc_wrap, None, None);
+        let mut scratch = BorderedScratch::default();
+        let sideways_page =
+            PageImage::new(1, 0, make_non_blank_rgb(1000, 800), PageSourceMode::Image);
+        let out = process_page_with_ops(sideways_page, &ctx, false, &mut scratch, &RotateAwareOps)
+            .unwrap();
+        assert_eq!(out.tables.len(), 1);
+        assert_eq!(
+            out.tables[0].rows,
+            vec![
+                vec!["Item", "Price"],
+                vec!["Coffee", "4.50"],
+                vec!["Tea", "3.00"],
+            ]
+        );
+        assert_eq!(
+            out.diagnostics.layout_labels,
+            BTreeMap::from([("code".to_owned(), 1usize)])
+        );
+        assert_eq!(out.diagnostics.ocr_token_count, 6);
+        assert!(out.diagnostics.zero_table_fallback);
+        assert_eq!(out.rotated_angle, Some(90));
+    }
+
+    #[test]
+    fn streaming_multiworker_diagnostics_aggregation_matches_single_worker() {
+        struct CodeReceiptOps;
+        impl PageFlowOps for CodeReceiptOps {
+            fn predict_orientation(
+                &self,
+                _rgb: &RgbImage,
+                _ctx: &PipelineContext<'_>,
+            ) -> Result<OrientationPrediction> {
+                Ok(OrientationPrediction {
+                    angle_deg: 0,
+                    rotate_cw_to_upright: 0,
+                    confidence: 0.99,
+                })
+            }
+            fn detect_layout(
+                &self,
+                _rgb: &RgbImage,
+                _ctx: &PipelineContext<'_>,
+            ) -> Result<PageLayoutResult> {
+                let code_reg = LayoutRegion {
+                    label: "code".to_owned(),
+                    score: 0.66,
+                    x1: 60.0,
+                    y1: 100.0,
+                    x2: 740.0,
+                    y2: 880.0,
+                };
+                Ok(PageLayoutResult {
+                    regions: vec![code_reg],
+                    tables: Vec::new(),
+                    pictures: Vec::new(),
+                    captions: Vec::new(),
+                })
+            }
+            fn dispatch_selective_ocr(
+                &self,
+                _work_page: &PageImage,
+                _ctx: &PipelineContext<'_>,
+                _grids: &[DetectedGrid],
+                _detect_borderless: bool,
+                _crop_box: Option<RoiRect>,
+                _orientation_probe: Option<&mut Option<i32>>,
+                _cached_upgrade: &mut Option<(PageImage, f32, f32, f32, f32)>,
+            ) -> Result<Vec<OcrToken>> {
+                Ok(vec![
+                    OcrToken::new("Item", 90.0, 180.0, 190.0, 210.0),
+                    OcrToken::new("Price", 560.0, 180.0, 680.0, 210.0),
+                    OcrToken::new("Milk", 90.0, 240.0, 200.0, 270.0),
+                    OcrToken::new("2.49", 575.0, 240.0, 680.0, 270.0),
+                    OcrToken::new("Bread", 90.0, 300.0, 210.0, 330.0),
+                    OcrToken::new("3.20", 575.0, 300.0, 680.0, 330.0),
+                ])
+            }
+            fn extract_regions(
+                &self,
+                work_page: &PageImage,
+                work_gray: &GrayImage,
+                ctx: &PipelineContext<'_>,
+                layout_res: &PageLayoutResult,
+                bordered_grids: &[DetectedGrid],
+                use_native_layer: bool,
+                allow_ocr: bool,
+                orientation_probe: Option<&mut Option<i32>>,
+                diag: &mut PageDiagnostics,
+                scratch: &mut BorderedScratch,
+            ) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)> {
+                extract_layout_regions_and_grids_with_ops(
+                    work_page,
+                    work_gray,
+                    ctx,
+                    layout_res,
+                    bordered_grids,
+                    use_native_layer,
+                    allow_ocr,
+                    orientation_probe,
+                    diag,
+                    scratch,
+                    &PageFlowOcrAdapter(self),
+                )
+            }
+        }
+
+        let cfg = ExtractionConfig {
+            device: DeviceMode::Cpu,
+            layout: LayoutMode::Auto,
+            borderless_tables: true,
+            auto_rotate: false,
+            deskew: false,
+            workers: 2,
+            ..Default::default()
+        };
+        let acc_wrap = cpu_acc_wrap();
+        let ctx = make_cpu_ctx(&cfg, &acc_wrap, None, None);
+        let img = make_non_blank_rgb(800, 1000);
+        let pages: Vec<Result<PageImage>> = vec![
+            Ok(PageImage::new(1, 0, img.clone(), PageSourceMode::Render)),
+            Ok(PageImage::new(2, 0, img, PageSourceMode::Render)),
+        ];
+        let mut opened = pages.into_iter();
+        let mut acc = ResultAccumulator::new(&cfg, false, "w2_diag".to_owned());
+        let mut on_progress = |_: usize, _: usize, _: &str| {};
+        run_bounded_parallel_window_with(
+            &mut opened,
+            &ctx,
+            2,
+            0,
+            2,
+            &mut on_progress,
+            &mut acc,
+            |page, ctx, keep_dbg| {
+                let mut scratch = BorderedScratch::default();
+                process_page_with_ops(page, ctx, keep_dbg, &mut scratch, &CodeReceiptOps)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(acc.layout_pages, 2);
+        assert_eq!(acc.ocr_invoked_pages, 2);
+        assert_eq!(acc.ocr_token_count, 12);
+        assert_eq!(acc.zero_table_fallback_pages, 2);
+        assert_eq!(
+            acc.layout_label_counts,
+            BTreeMap::from([("code".to_owned(), 2usize)])
+        );
+        let (groups, _) = acc.finalize_groups_and_debug(&cfg).unwrap();
+        assert_eq!(groups.len(), 1);
+    }
+
+    #[test]
+    fn probe_can_fallback_zero_tables_does_not_rerun_superseded_orientation_fallback() {
+        use std::sync::Mutex;
+
+        struct ProbeZeroFallbackOps {
+            ocr_angles: Mutex<Vec<i32>>,
+        }
+        impl PageFlowOps for ProbeZeroFallbackOps {
+            fn predict_orientation(
+                &self,
+                _rgb: &RgbImage,
+                _ctx: &PipelineContext<'_>,
+            ) -> Result<OrientationPrediction> {
+                // Moderate-confidence 90° initial rotation -> triggers `ori_needs_verify`.
+                Ok(OrientationPrediction {
+                    angle_deg: 270,
+                    confidence: 0.72,
+                    rotate_cw_to_upright: 90,
+                })
+            }
+            fn detect_layout(
+                &self,
+                rgb: &RgbImage,
+                _ctx: &PipelineContext<'_>,
+            ) -> Result<PageLayoutResult> {
+                let (w, h) = rgb.dimensions();
+                // Large `code` box triggers zero-table fallback on every orientation where it runs.
+                Ok(PageLayoutResult {
+                    regions: vec![LayoutRegion {
+                        label: "code".to_owned(),
+                        score: 0.85,
+                        x1: 40.0,
+                        y1: 40.0,
+                        x2: (w - 40) as f32,
+                        y2: (h - 40) as f32,
+                    }],
+                    tables: Vec::new(),
+                    pictures: Vec::new(),
+                    captions: Vec::new(),
+                })
+            }
+            fn dispatch_selective_ocr(
+                &self,
+                work_page: &PageImage,
+                _ctx: &PipelineContext<'_>,
+                _grids: &[DetectedGrid],
+                _detect_borderless: bool,
+                _crop_box: Option<RoiRect>,
+                _orientation_probe: Option<&mut Option<i32>>,
+                _cached_upgrade: &mut Option<(PageImage, f32, f32, f32, f32)>,
+            ) -> Result<Vec<OcrToken>> {
+                self.ocr_angles
+                    .lock()
+                    .unwrap()
+                    .push(work_page.rotation_angle);
+                // Return 3 tokens (< 4 threshold) so zero-table fallback returns 0 tables cleanly.
+                Ok(vec![
+                    OcrToken::new("A", 100.0, 100.0, 140.0, 120.0),
+                    OcrToken::new("B", 200.0, 100.0, 240.0, 120.0),
+                    OcrToken::new("C", 300.0, 100.0, 340.0, 120.0),
+                ])
+            }
+            fn extract_regions(
+                &self,
+                work_page: &PageImage,
+                _work_gray: &GrayImage,
+                _ctx: &PipelineContext<'_>,
+                _layout_res: &PageLayoutResult,
+                _bordered_grids: &[DetectedGrid],
+                _use_native_layer: bool,
+                _allow_ocr: bool,
+                orientation_probe: Option<&mut Option<i32>>,
+                _diag: &mut PageDiagnostics,
+                _scratch: &mut BorderedScratch,
+            ) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)> {
+                // On the initial 90° pass, orientation probe suggests +90° (total 180°, so `probe_can_fallback == true`).
+                if work_page.rotation_angle == 90 && orientation_probe.is_some() {
+                    return Ok((Vec::new(), true, Some(90)));
+                }
+                Ok((Vec::new(), false, None))
+            }
+        }
+
+        let ops = ProbeZeroFallbackOps {
+            ocr_angles: Mutex::new(Vec::new()),
+        };
+        let cfg = ExtractionConfig {
+            device: DeviceMode::Cpu,
+            layout: LayoutMode::Auto,
+            borderless_tables: true,
+            auto_rotate: true,
+            deskew: false,
+            workers: 1,
+            ..Default::default()
+        };
+        let acc_wrap = cpu_acc_wrap();
+        let ctx = make_cpu_ctx(&cfg, &acc_wrap, None, None);
+        let mut scratch = BorderedScratch::default();
+        let out = process_page_with_ops(
+            PageImage::new(1, 0, make_non_blank_rgb(600, 800), PageSourceMode::Image),
+            &ctx,
+            true,
+            &mut scratch,
+            &ops,
+        )
+        .unwrap();
+
+        assert!(out.tables.is_empty());
+        // Zero-table fallback must run once on 180° (inside `finish_after_probe_rotation`)
+        // and once on 0° (`orig_page`), NEVER again on the superseded 90° `work_page`!
+        assert_eq!(*ops.ocr_angles.lock().unwrap(), vec![180, 0]);
+        // `orig_fallback` ran OCR on 0°, so final diagnostics + angle + debug image stay on 0°.
+        assert_eq!(out.rotated_angle, None);
+        assert_eq!(out.diagnostics.ocr_token_count, 3);
+        assert!(out.diagnostics.zero_table_fallback);
+        assert_eq!(
+            out.diagnostics.layout_labels,
+            BTreeMap::from([("code".to_owned(), 1usize)])
+        );
     }
 }

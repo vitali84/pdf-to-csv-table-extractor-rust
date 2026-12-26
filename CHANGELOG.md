@@ -2,6 +2,24 @@
 
 All notable changes to `pdf-to-csv-table-extractor` (`pdf_table_extractor` library and `pdf2csv-tables` CLI) are documented in this file.
 
+## [0.2.0] - 2026-12-26
+
+### Added
+- **Unified scanned-PDF & image zero-table borderless fallback (`pipeline`):** Shared three-pass fallback for both scanned PDFs and standalone photos/images when primary layout + bordered detection yield zero tables — recovering 2-column receipts, invoices, mobile app expense cards (`document_index` / stacked cards), horizontally split `text` columns, large `code` receipt blocks, and sparse-layout aged scans (via Gaussian adaptive unlabeled-ink detection) while keeping high-confidence charts, flowcharts, and 2-column wrapped prose at zero tables.
+- **Consensus vertical-gutter borderless recovery (`cv_tables::borderless`):** Exported `find_consensus_column_bands` (with descending gutter-width greedy split pruning that preserves primary gutters even when summary/banner rows bridge them) and tight-gutter close-up photo retry (`>= 5` rows, short-word prose guard), plus `map_tokens_to_table_with_diagnostics`.
+- **Gaussian adaptive inverse thresholding (`cv_ops::filters`):** Exported `adaptive_threshold_gaussian_inv` matching OpenCV `ADAPTIVE_THRESH_GAUSSIAN_C | THRESH_BINARY_INV` with exact small-kernel (`3`/`5`/`7`) tables, separable parallel/sequential passes, thread-local scratch reuse, and overflow-safe `i64` threshold math.
+- **Zero-PII extraction diagnostics (`models`, `exporter`, `pipeline`):** Added `ocr_invoked_pages`, `ocr_token_count`, `zero_table_fallback_pages`, `borderless_prose_rejected`, and `layout_label_counts` to `ExtractionResult` and `ExtractionManifest` with thread-isolated per-page aggregation deterministic across single- and multi-worker runs.
+- **Distribution & container improvements:** Added `cargo-binstall` metadata, multi-target GHCR container images (`Dockerfile`), read-only cache fast path for pre-warmed containers, Homebrew tap release automation, and published mdBook documentation on GitHub Pages.
+- **Real-world & mobile scan E2E test suites:** Added 19 public-domain / open-license real-world scans, camera photos, and mobile JPEG fixtures (`tests/mobile_jpeg_e2e.rs`, `tests/real_world_scans_e2e.rs`) including lossless scanned-PDF vs. JPEG parity tests and documented provenance (`THIRD_PARTY_NOTICES.md` Section 7, `SOURCES.md`).
+
+### Fixed
+- **Margin-invariant borderless layout & hanging-indent invoices (`pipeline`):** Normalized borderless table CC checks against horizontal `content_span` and added an anchored-compact 2-column guard so hanging-indent labels opposite compact value columns recover reliably across JPEG decoders without triggering prose false positives.
+- **Auto-language hallucination guard on degraded pages (`ocr`):** Require candidate script packs to clear a median confidence floor (`0.55`) across low-PP-OCRv6 crops (`>= 4` crops) and gate short-circuits on candidate qualification, preventing sparse foreign-script hallucinations on upside-down/blurred pages from locking `AutoLangState` before clean pages are read.
+- **Stale-orientation fallback & diagnostics isolation (`pipeline`):** Avoid re-running zero-table fallback on a superseded `doc_ori` orientation after a probe rotation already ran fallback and returned zero tables, and align `0°` fallback diagnostics/angle/debug metadata consistently.
+
+### Changed
+- **Breaking (Rust struct literals / exhaustive destructuring):** Added 5 public diagnostic fields (`ocr_invoked_pages`, `ocr_token_count`, `zero_table_fallback_pages`, `borderless_prose_rejected`, `layout_label_counts`) to `ExtractionResult` and `ExtractionManifest`. Serialized JSON manifests remain backwards-compatible via `#[serde(default)]`.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

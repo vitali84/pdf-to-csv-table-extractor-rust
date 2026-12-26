@@ -127,6 +127,14 @@ pub struct ExtractionManifest {
     pub native_text_pages: usize,
     pub ocr_pages: usize,
     pub layout_pages: usize,
+    #[serde(default)]
+    pub ocr_invoked_pages: usize,
+    #[serde(default)]
+    pub ocr_token_count: usize,
+    #[serde(default)]
+    pub zero_table_fallback_pages: usize,
+    #[serde(default)]
+    pub borderless_prose_rejected: usize,
     pub raw_table_count: usize,
     pub logical_table_count: usize,
     pub reconciliation: ReconciliationSummary,
@@ -134,6 +142,8 @@ pub struct ExtractionManifest {
     pub tables: Vec<serde_json::Value>,
     pub warnings: Vec<String>,
     pub debug_images: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub layout_label_counts: BTreeMap<String, usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detected_ocr_lang: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -774,6 +784,10 @@ pub fn build_manifest(
         native_text_pages: result.native_text_pages,
         ocr_pages: result.ocr_pages,
         layout_pages: result.layout_pages,
+        ocr_invoked_pages: result.ocr_invoked_pages,
+        ocr_token_count: result.ocr_token_count,
+        zero_table_fallback_pages: result.zero_table_fallback_pages,
+        borderless_prose_rejected: result.borderless_prose_rejected,
         raw_table_count: result.raw_tables.len(),
         logical_table_count: result.groups.len(),
         reconciliation,
@@ -785,6 +799,7 @@ pub fn build_manifest(
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect(),
+        layout_label_counts: result.layout_label_counts.clone(),
         detected_ocr_lang: result.detected_ocr_lang.clone(),
         ocr_lang_uncertain: result.ocr_lang_uncertain,
         rotated_pages: result.rotated_pages.clone(),

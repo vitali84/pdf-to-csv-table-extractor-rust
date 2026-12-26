@@ -188,6 +188,316 @@ fn line_y_range(tokens: &[&OcrToken], line: &[usize]) -> (f64, f64) {
     (min_y, max_y)
 }
 
+/// Group consecutive multi-segment lines within `max_row_gap` into runs of `>= 3` rows.
+fn collect_borderless_runs(
+    tokens: &[&OcrToken],
+    lines: &[Vec<usize>],
+    line_segments: &[Vec<(f64, f64)>],
+    max_row_gap: f64,
+) -> Vec<Vec<usize>> {
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    let mut current_run: Vec<usize> = Vec::new();
+    for (idx, segs) in line_segments.iter().enumerate() {
+        if segs.len() >= 2 {
+            if let Some(&prev_idx) = current_run.last() {
+                let (_, prev_y2) = line_y_range(tokens, &lines[prev_idx]);
+                let (curr_y1, _) = line_y_range(tokens, &lines[idx]);
+                if curr_y1 - prev_y2 > max_row_gap {
+                    if current_run.len() >= 3 {
+                        runs.push(std::mem::take(&mut current_run));
+                    } else {
+                        current_run.clear();
+                    }
+                    current_run.push(idx);
+                } else {
+                    current_run.push(idx);
+                }
+            } else {
+                current_run.push(idx);
+            }
+        } else if current_run.len() >= 3 {
+            runs.push(std::mem::take(&mut current_run));
+        } else {
+            current_run.clear();
+        }
+    }
+    if current_run.len() >= 3 {
+        runs.push(current_run);
+    }
+    runs
+}
+
+/// Find column x-bands from token-level vertical whitespace gutters across `run_lines`.
+///
+/// Resists isolated spanning summary/tax rows that bridge adjacent columns and cause pure-union
+/// `merge_x_bands` to collapse into a single band, and recovers tightly aligned large-font
+/// columns when at least one strong primary vertical gutter is confirmed.
+pub fn find_consensus_column_bands(
+    run_lines: &[Vec<OcrToken>],
+    primary_gutter_w: f64,
+    secondary_gutter_w: f64,
+    max_cross_ratio: f64,
+    min_side_ratio: f64,
+) -> Vec<(f64, f64)> {
+    let ref_lines: Vec<Vec<&OcrToken>> = run_lines.iter().map(|ln| ln.iter().collect()).collect();
+    find_consensus_column_bands_refs(
+        &ref_lines,
+        primary_gutter_w,
+        secondary_gutter_w,
+        max_cross_ratio,
+        min_side_ratio,
+    )
+}
+
+fn find_consensus_column_bands_refs(
+    run_lines: &[Vec<&OcrToken>],
+    primary_gutter_w: f64,
+    secondary_gutter_w: f64,
+    max_cross_ratio: f64,
+    min_side_ratio: f64,
+) -> Vec<(f64, f64)> {
+    let n_rows = run_lines.len();
+    if n_rows < 3 {
+        return Vec::new();
+    }
+
+    let all_toks: Vec<&OcrToken> = run_lines.iter().flat_map(|ln| ln.iter().copied()).collect();
+    if all_toks.len() < 6 {
+        return Vec::new();
+    }
+
+    let mut min_x1 = f64::INFINITY;
+    let mut max_x2 = f64::NEG_INFINITY;
+    for tok in &all_toks {
+        let tx1 = f64::from(tok.x1);
+        let tx2 = f64::from(tok.x2);
+        if tx1.is_finite() && tx2.is_finite() && tx2 > tx1 {
+            min_x1 = min_x1.min(tx1);
+            max_x2 = max_x2.max(tx2);
+        }
+    }
+    if !min_x1.is_finite() || !max_x2.is_finite() || max_x2 <= min_x1 {
+        return Vec::new();
+    }
+
+    let x_min = min_x1.floor() as i64;
+    let x_max = max_x2.ceil() as i64;
+    let span_i64 = x_max.saturating_sub(x_min);
+    let min_span = 16i64.max(primary_gutter_w.ceil().max(0.0) as i64);
+    if span_i64 < min_span || span_i64 > 1_000_000 {
+        return Vec::new();
+    }
+    let span = span_i64 as usize;
+
+    // Build per-x row occupancy (at most +1 per row using merged intra-row token spans).
+    let mut occ = vec![0i32; span];
+    let mut raw_row_spans: Vec<(f64, f64)> = Vec::new();
+    for ln in run_lines {
+        raw_row_spans.clear();
+        raw_row_spans.extend(ln.iter().filter_map(|t| {
+            let tx1 = f64::from(t.x1);
+            let tx2 = f64::from(t.x2);
+            (tx1.is_finite() && tx2.is_finite() && tx2 > tx1).then_some((tx1, tx2))
+        }));
+        for (sx1, sx2) in merge_x_bands(&raw_row_spans, 0.0) {
+            if !sx1.is_finite() || !sx2.is_finite() || sx2 <= sx1 {
+                continue;
+            }
+            let lo = (sx1.floor() as i64)
+                .saturating_sub(x_min)
+                .clamp(0, span_i64) as usize;
+            let hi = (sx2.ceil() as i64).saturating_sub(x_min).clamp(0, span_i64) as usize;
+            if hi > lo {
+                for slot in &mut occ[lo..hi] {
+                    *slot += 1;
+                }
+            }
+        }
+    }
+
+    let max_cross = (max_cross_ratio * n_rows as f64).floor() as i32;
+    let min_side_rows = 3usize.max((min_side_ratio * n_rows as f64).ceil() as usize);
+
+    let extract_runs = |pred: &dyn Fn(i32) -> bool, min_width: f64| -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
+        let mut start: Option<usize> = None;
+        for (idx, &v) in occ.iter().enumerate() {
+            if pred(v) {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+            } else if let Some(s) = start.take()
+                && s > 0
+                && ((idx - s) as f64) >= min_width
+            {
+                found.push((s, idx));
+            }
+        }
+        found
+    };
+
+    let primary_gutters = extract_runs(&|v| v <= max_cross, primary_gutter_w);
+    if primary_gutters.is_empty() {
+        return Vec::new();
+    }
+
+    // Combine confirmed primary gutters with strict zero-crossing secondary gutters.
+    let mut candidates = primary_gutters;
+    let zero_gutters = extract_runs(&|v| v == 0, secondary_gutter_w);
+    for (zg1, zg2) in zero_gutters {
+        if !candidates
+            .iter()
+            .any(|&(pg1, pg2)| zg2.min(pg2) > zg1.max(pg1))
+        {
+            candidates.push((zg1, zg2));
+        }
+    }
+    candidates.sort_unstable();
+
+    // Keep only gutters that split tokens into populated bands on both sides.
+    let mut candidate_splits: Vec<(f64, f64)> = Vec::new();
+    for (gx1, gx2) in candidates {
+        let mid = (x_min as f64) + 0.5 * ((gx1 + gx2) as f64);
+        let left_rows = run_lines
+            .iter()
+            .filter(|ln| ln.iter().any(|t| f64::from(t.cx()) < mid))
+            .count();
+        let right_rows = run_lines
+            .iter()
+            .filter(|ln| ln.iter().any(|t| f64::from(t.cx()) >= mid))
+            .count();
+        if left_rows >= min_side_rows && right_rows >= min_side_rows {
+            candidate_splits.push((mid, (gx2 - gx1) as f64));
+        }
+    }
+    if candidate_splits.is_empty() {
+        return Vec::new();
+    }
+
+    // Greedily accept splits in descending gutter-width order so a wide primary gutter is never
+    // discarded because of a narrow adjacent secondary gutter around an optional sub-token.
+    candidate_splits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.total_cmp(&b.0)));
+    let mut kept_splits: Vec<f64> = Vec::new();
+    for (mid, _width) in candidate_splits {
+        let pos = kept_splits.partition_point(|&s| s < mid);
+        let lo_bound = if pos > 0 {
+            kept_splits[pos - 1]
+        } else {
+            (x_min as f64) - 1.0
+        };
+        let hi_bound = if pos < kept_splits.len() {
+            kept_splits[pos]
+        } else {
+            (x_max as f64) + 1.0
+        };
+        let left_pop = run_lines
+            .iter()
+            .filter(|ln| {
+                ln.iter().any(|t| {
+                    let cx = f64::from(t.cx());
+                    cx >= lo_bound && cx < mid
+                })
+            })
+            .count();
+        let right_pop = run_lines
+            .iter()
+            .filter(|ln| {
+                ln.iter().any(|t| {
+                    let cx = f64::from(t.cx());
+                    cx >= mid && cx < hi_bound
+                })
+            })
+            .count();
+        if left_pop >= min_side_rows && right_pop >= min_side_rows {
+            kept_splits.insert(pos, mid);
+        }
+    }
+    if kept_splits.is_empty() {
+        return Vec::new();
+    }
+
+    // Build clean non-overlapping band extents clamped to each split midpoint.
+    let mut edges = Vec::with_capacity(kept_splits.len() + 2);
+    edges.push(x_min as f64);
+    edges.extend_from_slice(&kept_splits);
+    edges.push(x_max as f64);
+
+    let mut bands = Vec::with_capacity(edges.len() - 1);
+    for bi in 0..(edges.len() - 1) {
+        let lo_edge = edges[bi];
+        let hi_edge = edges[bi + 1];
+        let is_last = bi == edges.len() - 2;
+        let mut min_bx1 = f64::INFINITY;
+        let mut max_bx2 = f64::NEG_INFINITY;
+        let mut any_tok = false;
+        for tok in &all_toks {
+            let cx = f64::from(tok.cx());
+            if (cx >= lo_edge && cx < hi_edge) || (is_last && cx == hi_edge) {
+                min_bx1 = min_bx1.min(f64::from(tok.x1));
+                max_bx2 = max_bx2.max(f64::from(tok.x2));
+                any_tok = true;
+            }
+        }
+        if !any_tok {
+            return Vec::new();
+        }
+        let mut bx1 = lo_edge.max(min_bx1);
+        let mut bx2 = hi_edge.min(max_bx2);
+        if bx2 <= bx1 {
+            bx1 = lo_edge;
+            bx2 = hi_edge;
+        }
+        bands.push((bx1, bx2));
+    }
+    bands
+}
+
+fn build_borderless_grid_from_run(
+    tokens: &[&OcrToken],
+    lines: &[Vec<usize>],
+    run: &[usize],
+    bands: &[(f64, f64)],
+    width: u32,
+    height: u32,
+) -> DetectedGrid {
+    let col_bounds = build_monotonic_bounds(bands, width, 8.0);
+    let line_y_ranges: Vec<(f64, f64)> = run
+        .iter()
+        .map(|&li| line_y_range(tokens, &lines[li]))
+        .collect();
+    let row_bounds = build_monotonic_bounds(&line_y_ranges, height, 6.0);
+
+    DetectedGrid {
+        x1: col_bounds[0],
+        y1: row_bounds[0],
+        x2: *col_bounds.last().expect("non-empty col_bounds"),
+        y2: *row_bounds.last().expect("non-empty row_bounds"),
+        row_bounds,
+        col_bounds,
+        has_borders: false,
+        cell_merges: Vec::new(),
+    }
+}
+
+fn count_multi_band_rows(run_items: &[Vec<(f64, f64)>], bands: &[(f64, f64)]) -> usize {
+    let mut multi_band_rows = 0usize;
+    let mut hit_bands = HashSet::with_capacity(bands.len());
+    for row_intervals in run_items {
+        hit_bands.clear();
+        for &(sx1, sx2) in row_intervals {
+            for (b_idx, &(bx1, bx2)) in bands.iter().enumerate() {
+                if sx2.min(bx2) - sx1.max(bx1) > 0.0 {
+                    hit_bands.insert(b_idx);
+                }
+            }
+        }
+        if hit_bands.len() >= 2 {
+            multi_band_rows += 1;
+        }
+    }
+    multi_band_rows
+}
+
 /// Detect whitespace-aligned borderless tables from OCR tokens outside `exclude_boxes`.
 pub fn detect_borderless_tables(
     tokens: &[OcrToken],
@@ -221,38 +531,7 @@ pub fn detect_borderless_tables(
         .iter()
         .map(|ln| split_line_into_columns(&remaining, ln, gap_threshold))
         .collect();
-
-    let mut runs: Vec<Vec<usize>> = Vec::new();
-    let mut current_run: Vec<usize> = Vec::new();
-    for (idx, segs) in line_segments.iter().enumerate() {
-        if segs.len() >= 2 {
-            if let Some(&prev_idx) = current_run.last() {
-                let (_, prev_y2) = line_y_range(&remaining, &lines[prev_idx]);
-                let (curr_y1, _) = line_y_range(&remaining, &lines[idx]);
-                if curr_y1 - prev_y2 > max_row_gap {
-                    if current_run.len() >= 3 {
-                        runs.push(std::mem::take(&mut current_run));
-                    } else {
-                        current_run.clear();
-                    }
-                    current_run.push(idx);
-                } else {
-                    current_run.push(idx);
-                }
-            } else {
-                current_run.push(idx);
-            }
-        } else {
-            if current_run.len() >= 3 {
-                runs.push(std::mem::take(&mut current_run));
-            } else {
-                current_run.clear();
-            }
-        }
-    }
-    if current_run.len() >= 3 {
-        runs.push(current_run);
-    }
+    let runs = collect_borderless_runs(&remaining, &lines, &line_segments, max_row_gap);
 
     let mut borderless_grids = Vec::new();
     for run in runs {
@@ -260,47 +539,108 @@ pub fn detect_borderless_tables(
             .iter()
             .flat_map(|&li| line_segments[li].iter().copied())
             .collect();
-        let bands = merge_x_bands(&all_segs, median_h * 0.4);
+        let mut bands = merge_x_bands(&all_segs, median_h * 0.4);
+        let mut used_consensus = false;
+
+        // When `merge_x_bands` collapses to 1 band (spanning row bridged all columns) or merges
+        // multiple sub-columns into an overly wide band (e.g. summary row bridging Col 1-2 on a
+        // 4-column receipt while Col 4 stayed separate), check token-level vertical gutters.
+        let min_seg_x = all_segs.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
+        let max_seg_x = all_segs
+            .iter()
+            .map(|s| s.1)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let run_span = (max_seg_x - min_seg_x).max(1.0);
+        let has_wide_band = bands
+            .iter()
+            .any(|&(bx1, bx2)| (bx2 - bx1) >= 0.45 * run_span);
+        if bands.len() < 2 || (bands.len() <= 2 && has_wide_band && run.len() >= 5) {
+            let run_tok_lines: Vec<Vec<&OcrToken>> = run
+                .iter()
+                .map(|&li| lines[li].iter().map(|&ti| remaining[ti]).collect())
+                .collect();
+            let consensus_bands = find_consensus_column_bands_refs(
+                &run_tok_lines,
+                (median_h * 0.70).max(f64::from(width) * 0.03),
+                (median_h * 0.45).max(f64::from(width) * 0.02),
+                0.20,
+                0.45,
+            );
+            if consensus_bands.len() >= 2 && consensus_bands.len() > bands.len() {
+                bands = consensus_bands;
+                used_consensus = true;
+            }
+        }
+
         if bands.len() < 2 {
             continue;
         }
 
-        let mut multi_band_rows = 0usize;
-        let mut hit_bands = HashSet::with_capacity(bands.len());
-        for &line_idx in &run {
-            hit_bands.clear();
-            for &(sx1, sx2) in &line_segments[line_idx] {
-                for (b_idx, &(bx1, bx2)) in bands.iter().enumerate() {
-                    if sx2.min(bx2) - sx1.max(bx1) > 0.0 {
-                        hit_bands.insert(b_idx);
-                    }
-                }
-            }
-            if hit_bands.len() >= 2 {
-                multi_band_rows += 1;
-            }
-        }
+        let row_intervals: Vec<Vec<(f64, f64)>> = if used_consensus {
+            run.iter()
+                .map(|&li| {
+                    lines[li]
+                        .iter()
+                        .map(|&ti| (f64::from(remaining[ti].x1), f64::from(remaining[ti].x2)))
+                        .collect()
+                })
+                .collect()
+        } else {
+            run.iter().map(|&li| line_segments[li].clone()).collect()
+        };
+        let multi_band_rows = count_multi_band_rows(&row_intervals, &bands);
         if (multi_band_rows as f64) / (run.len() as f64) < 0.65 {
             continue;
         }
 
-        let col_bounds = build_monotonic_bounds(&bands, width, 8.0);
-        let line_y_ranges: Vec<(f64, f64)> = run
-            .iter()
-            .map(|&li| line_y_range(&remaining, &lines[li]))
-            .collect();
-        let row_bounds = build_monotonic_bounds(&line_y_ranges, height, 6.0);
+        borderless_grids.push(build_borderless_grid_from_run(
+            &remaining, &lines, &run, &bands, width, height,
+        ));
+    }
 
-        borderless_grids.push(DetectedGrid {
-            x1: col_bounds[0],
-            y1: row_bounds[0],
-            x2: *col_bounds.last().expect("non-empty col_bounds"),
-            y2: *row_bounds.last().expect("non-empty row_bounds"),
-            row_bounds,
-            col_bounds,
-            has_borders: false,
-            cell_merges: Vec::new(),
-        });
+    if borderless_grids.is_empty() {
+        // Close-up / large-font photos (e.g. smartphone receipts with med_h ~ 45px) can have
+        // clean vertical column gutters narrower than `1.8 * median_h`. Retry with a tighter
+        // gap threshold strictly validated by near-zero-crossing vertical gutter consensus.
+        let tight_gap_threshold = (median_h * 0.75).max(f64::from(width) * 0.025);
+        let tight_row_gap = (median_h * 0.90).max(f64::from(height) * 0.025);
+        let tight_segments: Vec<Vec<(f64, f64)>> = lines
+            .iter()
+            .map(|ln| split_line_into_columns(&remaining, ln, tight_gap_threshold))
+            .collect();
+        let tight_runs =
+            collect_borderless_runs(&remaining, &lines, &tight_segments, tight_row_gap);
+        for run in tight_runs {
+            let run_tok_lines: Vec<Vec<&OcrToken>> = run
+                .iter()
+                .map(|&li| lines[li].iter().map(|&ti| remaining[ti]).collect())
+                .collect();
+            let bands = find_consensus_column_bands_refs(
+                &run_tok_lines,
+                (median_h * 0.70).max(f64::from(width) * 0.025),
+                (median_h * 0.32).max(12.0),
+                0.10,
+                0.75,
+            );
+            if bands.len() < 2 {
+                continue;
+            }
+            let row_intervals: Vec<Vec<(f64, f64)>> = run
+                .iter()
+                .map(|&li| {
+                    lines[li]
+                        .iter()
+                        .map(|&ti| (f64::from(remaining[ti].x1), f64::from(remaining[ti].x2)))
+                        .collect()
+                })
+                .collect();
+            if (count_multi_band_rows(&row_intervals, &bands) as f64) / (run.len() as f64) < 0.75 {
+                continue;
+            }
+            borderless_grids.push(build_borderless_grid_from_run(
+                &remaining, &lines, &run, &bands, width, height,
+            ));
+        }
     }
 
     borderless_grids

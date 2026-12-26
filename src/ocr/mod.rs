@@ -57,6 +57,7 @@ const AUTO_HE_SHORT_CIRCUIT_CHARS: usize = 15;
 const AUTO_HE_SHORT_CIRCUIT_MARGIN: f32 = 0.30;
 const AUTO_WINNER_MIN_CONF: f32 = 0.72;
 const AUTO_WINNER_MIN_MARGIN: f32 = 0.06;
+const AUTO_CAND_LOW_V6_MIN_MEDIAN: f32 = 0.55;
 const AUTO_FALLBACK_LOCK_MIN_CONF: f32 = 0.78;
 const AUTO_FALLBACK_LOCK_MAX_LOW_RATIO: f32 = 0.40;
 const AUTO_MAX_DEFERRED_PROBE_PAGES: usize = 3;
@@ -1912,6 +1913,11 @@ impl AutoLangState {
             .collect();
         let v6_cand_scores: Vec<f32> = ranked_for_cand.iter().map(|&i| v6_all_scores[i]).collect();
         let v6_cand_baseline = median_f32(&v6_cand_scores);
+        let low_v6_indices: Vec<usize> = v6_cand_scores
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &s)| (s < AUTO_LOW_CONF_THRESHOLD).then_some(idx))
+            .collect();
 
         if v6_greek_chars >= 3 {
             if let Some(pos) = core_cands.iter().position(|c| c == "el") {
@@ -1946,7 +1952,28 @@ impl AutoLangState {
             let cand_score = outcome.score;
             let cand_chars = outcome.native_chars;
             let margin = cand_score - cand_baseline;
-            let qualifies = cand_chars >= AUTO_MIN_NATIVE_CHARS
+            // Guard against sparse hallucinations on severely degraded / upside-down foreign-script
+            // pages where a candidate emits empty/low-conf noise on most low-v6 crops but lucky
+            // strokes on 2-3 crops push `median(native_scores)` past `AUTO_WINNER_MIN_CONF`.
+            let low_v6_cand_credible = if low_v6_indices.len() >= 4 {
+                let low_v6_cand_scores: Vec<f32> = low_v6_indices
+                    .iter()
+                    .filter_map(|&idx| outcome.lines.get(idx))
+                    .map(|line| {
+                        if !line.text.trim().is_empty() && line.confidence.is_finite() {
+                            line.confidence
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect();
+                low_v6_cand_scores.len() < 4
+                    || median_f32(&low_v6_cand_scores) >= AUTO_CAND_LOW_V6_MIN_MEDIAN
+            } else {
+                true
+            };
+            let qualifies = low_v6_cand_credible
+                && cand_chars >= AUTO_MIN_NATIVE_CHARS
                 && cand_score >= AUTO_WINNER_MIN_CONF
                 && margin >= AUTO_WINNER_MIN_MARGIN;
             if qualifies {
@@ -1966,13 +1993,15 @@ impl AutoLangState {
                 }
             }
 
-            if cand_score >= AUTO_SHORT_CIRCUIT_CONF
+            if qualifies
+                && cand_score >= AUTO_SHORT_CIRCUIT_CONF
                 && cand_chars >= 6
                 && margin >= AUTO_SHORT_CIRCUIT_MARGIN
             {
                 return Ok(true);
             }
-            if is_core
+            if qualifies
+                && is_core
                 && cand_code == "he"
                 && cand_score >= AUTO_HE_SHORT_CIRCUIT_CONF
                 && cand_chars >= AUTO_HE_SHORT_CIRCUIT_CHARS
@@ -2795,5 +2824,215 @@ mod tests {
         );
         assert!(state.is_locked());
         assert_eq!(state.detected_code().as_deref(), Some("ru"));
+    }
+
+    #[test]
+    fn auto_lang_rejects_sparse_candidate_hallucination_on_degraded_crops() {
+        let en_cfg = resolve_ocr_language_by_name(Some("en"), None).unwrap();
+        let he_cfg = resolve_ocr_language_by_name(Some("he"), None).unwrap();
+        let ar_cfg = resolve_ocr_language_by_name(Some("ar"), None).unwrap();
+
+        struct SparseHallucOps {
+            v6: Vec<OcrRecLine>,
+            cand_lines: Vec<OcrRecLine>,
+            cand_score: f32,
+            cand_chars: usize,
+            cand_cfg: ResolvedOcrLanguage,
+            cand_sample: String,
+            native_indices: Vec<usize>,
+        }
+        impl AutoProbeOps for SparseHallucOps {
+            type Winner = ();
+            fn recognize_v6(
+                &self,
+                crops: &[RgbImage],
+                _cancel_check: Option<CancelCheck<'_>>,
+            ) -> Result<Vec<OcrRecLine>> {
+                Ok(self.v6.iter().take(crops.len()).cloned().collect())
+            }
+            fn probe_candidate(
+                &self,
+                _crops: &[RgbImage],
+                _cand_code: &str,
+                _cancel_check: Option<CancelCheck<'_>>,
+            ) -> Result<Option<ProbeCandidateOutcome<()>>> {
+                Ok(Some(ProbeCandidateOutcome {
+                    score: self.cand_score,
+                    native_chars: self.cand_chars,
+                    cfg: self.cand_cfg.clone(),
+                    sample_text: self.cand_sample.clone(),
+                    lines: self.cand_lines.clone(),
+                    rec: (),
+                    native_indices: self.native_indices.clone(),
+                }))
+            }
+            fn recognize_winner(
+                &self,
+                _winner: &(),
+                crops: &[RgbImage],
+                _cancel_check: Option<CancelCheck<'_>>,
+            ) -> Result<Vec<OcrRecLine>> {
+                Ok(vec![
+                    OcrRecLine {
+                        text: "ok".to_owned(),
+                        confidence: 0.95,
+                    };
+                    crops.len()
+                ])
+            }
+        }
+
+        let mk = |pairs: &[(&str, f32)]| -> Vec<OcrRecLine> {
+            pairs
+                .iter()
+                .map(|(t, c)| OcrRecLine {
+                    text: (*t).to_owned(),
+                    confidence: *c,
+                })
+                .collect()
+        };
+
+        // 10 degraded low-v6 crops where Hebrew only matches 3 noisy crops (median=0.75)
+        // while emitting empty/low-conf garbage on the other 7 crops (low-v6 median ~0.36 < 0.55).
+        let crops10: Vec<RgbImage> = (0..10)
+            .map(|_| RgbImage::from_pixel(120, 32, image::Rgb([255, 255, 255])))
+            .collect();
+        let degraded_ops = SparseHallucOps {
+            v6: mk(&[
+                ("a", 0.30),
+                ("b", 0.32),
+                ("c", 0.34),
+                ("d", 0.35),
+                ("e", 0.38),
+                ("f", 0.40),
+                ("g", 0.42),
+                ("h", 0.44),
+                ("i", 0.46),
+                ("j", 0.48),
+            ]),
+            cand_lines: mk(&[
+                ("ן ן סי", 0.52),
+                ("v", 0.71),
+                ("", 0.0),
+                ("", 0.0),
+                ("לייו", 0.75),
+                ("o", 0.35),
+                ("", 0.0),
+                ("7", 0.37),
+                ("", 0.45),
+                ("ן ן", 0.75),
+            ]),
+            cand_score: 0.75,
+            cand_chars: 10,
+            cand_cfg: he_cfg.clone(),
+            cand_sample: "ן ן סי לייו ן ן".to_owned(),
+            native_indices: vec![0, 4, 9],
+        };
+        let state = AutoLangState::new();
+        state
+            .resolve_crops_decision_with_ops(
+                &crops10,
+                &[],
+                &en_cfg,
+                None,
+                None,
+                vec!["he".to_owned()],
+                vec![],
+                None,
+                &degraded_ops,
+            )
+            .unwrap();
+        assert!(!state.is_locked(), "sparse hallucination must not lock");
+        assert!(state.is_uncertain());
+        assert_eq!(state.detected_code(), None);
+
+        // Clean Arabic page 2 can now still probe and lock `ar`.
+        let clean_ar_ops = SparseHallucOps {
+            v6: mk(&[
+                ("??", 0.30),
+                ("??", 0.32),
+                ("??", 0.35),
+                ("100", 0.96),
+                ("200", 0.97),
+            ]),
+            cand_lines: mk(&[
+                ("الإجمالي", 0.97),
+                ("الكمية", 0.98),
+                ("الفئة", 0.96),
+                ("100", 0.99),
+                ("200", 0.99),
+            ]),
+            cand_score: 0.97,
+            cand_chars: 18,
+            cand_cfg: ar_cfg,
+            cand_sample: "الإجمالي الكمية الفئة".to_owned(),
+            native_indices: vec![0, 1, 2],
+        };
+        let (code, _) = state
+            .resolve_crops_decision_with_ops(
+                &crops10[..5],
+                &[],
+                &en_cfg,
+                None,
+                None,
+                vec!["ar".to_owned()],
+                vec![],
+                None,
+                &clean_ar_ops,
+            )
+            .unwrap();
+        assert_eq!(code, "ar");
+        assert!(state.is_locked());
+        assert!(!state.is_uncertain());
+
+        // Mixed bilingual table: 3 low-v6 Hebrew headers + 7 confident English/numeric crops still locks `he`.
+        let mixed_state = AutoLangState::new();
+        let mixed_he_ops = SparseHallucOps {
+            v6: mk(&[
+                ("??", 0.35),
+                ("??", 0.40),
+                ("??", 0.42),
+                ("100", 0.96),
+                ("200", 0.97),
+                ("300", 0.98),
+                ("400", 0.95),
+                ("500", 0.96),
+                ("600", 0.97),
+                ("700", 0.98),
+            ]),
+            cand_lines: mk(&[
+                ("סהכ", 0.95),
+                ("מחיר", 0.94),
+                ("כמות", 0.96),
+                ("100", 0.98),
+                ("200", 0.98),
+                ("300", 0.98),
+                ("400", 0.98),
+                ("500", 0.98),
+                ("600", 0.98),
+                ("700", 0.98),
+            ]),
+            cand_score: 0.95,
+            cand_chars: 11,
+            cand_cfg: he_cfg,
+            cand_sample: "סהכ מחיר כמות".to_owned(),
+            native_indices: vec![0, 1, 2],
+        };
+        let (mixed_code, _) = mixed_state
+            .resolve_crops_decision_with_ops(
+                &crops10,
+                &[],
+                &en_cfg,
+                None,
+                None,
+                vec!["he".to_owned()],
+                vec![],
+                None,
+                &mixed_he_ops,
+            )
+            .unwrap();
+        assert_eq!(mixed_code, "he");
+        assert!(mixed_state.is_locked());
+        assert!(!mixed_state.is_uncertain());
     }
 }

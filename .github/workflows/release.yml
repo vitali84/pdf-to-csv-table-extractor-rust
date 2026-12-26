@@ -77,10 +77,12 @@ jobs:
             --test exporter_tests \
             --test languages_tests \
             --test layout_onnx_tests \
+            --test mobile_jpeg_e2e \
             --test models_tests \
             --test ocr_tests \
             --test pdf_loader_tests \
             --test preprocess_tests \
+            --test real_world_scans_e2e \
             --test runtime_hardware_tests \
             --test schema_tests
 

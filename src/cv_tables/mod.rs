@@ -17,7 +17,8 @@ pub use bordered::{
     detect_bordered_tables, filter_bordered_grids_by_layout, is_valid_roi_bordered_grid,
 };
 pub use borderless::{
-    build_roi_scoped_table_grid, build_roi_scoped_table_grid_with_options, detect_borderless_tables,
+    build_roi_scoped_table_grid, build_roi_scoped_table_grid_with_options,
+    detect_borderless_tables, find_consensus_column_bands,
 };
 
 use borderless::{group_tokens_into_lines, median_f64, token_inside_box};
@@ -723,6 +724,18 @@ pub fn map_tokens_to_table_with_options(
     page: &PageImage,
     options: &MapTableOptions<'_>,
 ) -> Option<ExtractedTable> {
+    map_tokens_to_table_with_diagnostics(tokens, grid, page, options, None)
+}
+
+/// Populate a [`DetectedGrid`] from page tokens, incrementing `prose_rejected_out` when rejected
+/// by the borderless multi-column prose filter.
+pub fn map_tokens_to_table_with_diagnostics(
+    tokens: &[OcrToken],
+    grid: &DetectedGrid,
+    page: &PageImage,
+    options: &MapTableOptions<'_>,
+    prose_rejected_out: Option<&mut usize>,
+) -> Option<ExtractedTable> {
     let num_rows = grid.num_rows();
     let num_cols = grid.num_cols();
     if num_rows == 0 || num_cols == 0 {
@@ -866,6 +879,9 @@ pub fn map_tokens_to_table_with_options(
         && options.filter_borderless_prose
         && is_false_positive_borderless_prose(grid, &rows, page.width)
     {
+        if let Some(counter) = prose_rejected_out {
+            *counter += 1;
+        }
         return None;
     }
 

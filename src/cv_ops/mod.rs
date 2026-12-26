@@ -16,8 +16,8 @@ pub use components::{
 pub use distance::distance_transform_l2;
 pub(crate) use filters::gaussian_blur_3x3;
 pub use filters::{
-    adaptive_threshold_mean_inv, bilateral_filter, bilateral_filter_rgb, canny, gaussian_blur,
-    otsu_threshold, rgb_to_gray, rgb_to_hsv,
+    adaptive_threshold_gaussian_inv, adaptive_threshold_mean_inv, bilateral_filter,
+    bilateral_filter_rgb, canny, gaussian_blur, otsu_threshold, rgb_to_gray, rgb_to_hsv,
 };
 pub use geometry::{
     ResizeFilter, RotatedRect, approx_poly_dp, arc_length, bounding_rect, contour_area,

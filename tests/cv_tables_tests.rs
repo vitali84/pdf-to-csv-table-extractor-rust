@@ -1441,3 +1441,264 @@ fn build_roi_scoped_table_grid_compensates_inflated_native_loose_heights() {
     ];
     assert!(build_roi_scoped_table_grid_with_options(&gray, roi, &prose_tokens, true).is_none());
 }
+
+#[test]
+fn detect_borderless_tables_recovers_columns_when_summary_row_bridges_gutter() {
+    let page = blank_page(1096, 1500);
+    // 5 item rows (4 columns) + 1 total row + 1 spanning VAT row that crosses x=386..527.
+    let tokens = [
+        tok("ItemA", 84.0, 620.0, 342.0, 678.0, 0.99),
+        tok("29,000", 527.0, 620.0, 677.0, 678.0, 0.99),
+        tok("1", 755.0, 620.0, 786.0, 678.0, 0.99),
+        tok("29,000", 886.0, 620.0, 1045.0, 678.0, 0.99),
+        tok("ItemB", 86.0, 670.0, 386.0, 728.0, 0.99),
+        tok("14,000", 532.0, 670.0, 676.0, 728.0, 0.99),
+        tok("1", 755.0, 670.0, 786.0, 728.0, 0.99),
+        tok("14,000", 892.0, 670.0, 1045.0, 728.0, 0.99),
+        tok("ItemC", 87.0, 720.0, 339.0, 778.0, 0.99),
+        tok("13,000", 532.0, 720.0, 676.0, 778.0, 0.99),
+        tok("1", 754.0, 720.0, 789.0, 778.0, 0.99),
+        tok("13,000", 893.0, 720.0, 1045.0, 778.0, 0.99),
+        tok("ItemD", 83.0, 770.0, 342.0, 828.0, 0.99),
+        tok("14,000", 534.0, 770.0, 676.0, 828.0, 0.99),
+        tok("1", 754.0, 770.0, 789.0, 828.0, 0.99),
+        tok("14,000", 894.0, 770.0, 1045.0, 828.0, 0.99),
+        tok("Cola", 86.0, 820.0, 184.0, 878.0, 0.99),
+        tok("2,000", 549.0, 820.0, 676.0, 878.0, 0.99),
+        tok("3", 752.0, 820.0, 788.0, 878.0, 0.99),
+        tok("6,000", 909.0, 820.0, 1045.0, 878.0, 0.99),
+        // Total row
+        tok("Total", 83.0, 920.0, 208.0, 978.0, 0.99),
+        tok("76,000", 890.0, 920.0, 1055.0, 978.0, 0.99),
+        // Spanning VAT row bridging x=290..721 across Col 1..Col 2
+        tok("VAT", 290.0, 1020.0, 449.0, 1078.0, 0.99),
+        tok("TaxableBase", 443.0, 1020.0, 721.0, 1078.0, 0.99),
+        tok("69,094", 886.0, 1020.0, 1044.0, 1078.0, 0.99),
+    ];
+
+    let grids = detect_borderless_tables(&tokens, 1096, 1500, &[]);
+    assert_eq!(grids.len(), 1);
+    assert!(grids[0].num_cols() >= 3);
+    let tbl =
+        map_tokens_to_table_with_options(&tokens, &grids[0], &page, &MapTableOptions::default())
+            .expect("borderless receipt table must extract");
+    assert_eq!(tbl.rows.len(), 7);
+    assert_eq!(tbl.rows[0][0], "ItemA");
+    assert_eq!(tbl.rows[0].last().unwrap(), "29,000");
+    assert_eq!(tbl.rows[5].last().unwrap(), "76,000");
+}
+
+#[test]
+fn detect_borderless_tables_tight_gutter_closeup_photo_and_prose_guard() {
+    let page = blank_page(1200, 1600);
+    // 4 receipt item rows modeled on inet_cam_swiss_receipt.jpg (med_h=46, max gap on row 2 = 43px)
+    let receipt_tokens = [
+        tok("2xLatte Macchiato", 197.0, 592.0, 504.0, 638.0, 0.99),
+        tok("à", 544.0, 592.0, 574.0, 638.0, 0.99),
+        tok("4.50", 611.0, 592.0, 699.0, 638.0, 0.99),
+        tok("CHF", 710.0, 592.0, 778.0, 638.0, 0.99),
+        tok("9.00", 836.0, 592.0, 918.0, 638.0, 0.99),
+        tok("1xGloki", 201.0, 640.0, 326.0, 686.0, 0.99),
+        tok("à", 546.0, 640.0, 575.0, 686.0, 0.99),
+        tok("5.00", 610.0, 640.0, 697.0, 686.0, 0.99),
+        tok("CHF", 715.0, 640.0, 778.0, 686.0, 0.99),
+        tok("5.00", 836.0, 640.0, 919.0, 686.0, 0.99),
+        tok("1xSchweinschnitzel", 200.0, 688.0, 522.0, 734.0, 0.99),
+        tok("à", 544.0, 688.0, 574.0, 734.0, 0.99),
+        tok("22.00", 594.0, 688.0, 699.0, 734.0, 0.99),
+        tok("CHF", 717.0, 688.0, 779.0, 734.0, 0.99),
+        tok("22.00", 822.0, 688.0, 919.0, 734.0, 0.99),
+        tok("1xChässpätzli", 201.0, 736.0, 432.0, 782.0, 0.99),
+        tok("à", 549.0, 736.0, 576.0, 782.0, 0.99),
+        tok("18.50", 600.0, 736.0, 697.0, 782.0, 0.99),
+        tok("CHF", 717.0, 736.0, 781.0, 782.0, 0.99),
+        tok("18.50", 826.0, 736.0, 921.0, 782.0, 0.99),
+    ];
+
+    let grids = detect_borderless_tables(&receipt_tokens, 1200, 1600, &[]);
+    assert_eq!(grids.len(), 1);
+    assert!(grids[0].num_cols() >= 3);
+    let tbl = map_tokens_to_table_with_options(
+        &receipt_tokens,
+        &grids[0],
+        &page,
+        &MapTableOptions::default(),
+    )
+    .expect("tight-gutter receipt table must extract");
+    assert_eq!(tbl.rows.len(), 4);
+    assert_eq!(tbl.rows[0][0], "2xLatte Macchiato");
+    assert_eq!(tbl.rows[0].last().unwrap(), "9.00");
+    assert_eq!(tbl.rows[2][0], "1xSchweinschnitzel");
+    assert_eq!(tbl.rows[2].last().unwrap(), "22.00");
+
+    // Guardrail: large-font running prose with staggered normal word gaps must still yield 0 grids.
+    let prose_tokens = [
+        tok("This", 180.0, 200.0, 290.0, 246.0, 0.99),
+        tok("document", 310.0, 200.0, 520.0, 246.0, 0.99),
+        tok("contains", 540.0, 200.0, 740.0, 246.0, 0.99),
+        tok("ordinary", 760.0, 200.0, 940.0, 246.0, 0.99),
+        tok("paragraphs", 180.0, 255.0, 420.0, 301.0, 0.99),
+        tok("that", 440.0, 255.0, 535.0, 301.0, 0.99),
+        tok("never", 555.0, 255.0, 690.0, 301.0, 0.99),
+        tok("form", 710.0, 255.0, 830.0, 301.0, 0.99),
+        tok("columns", 180.0, 310.0, 360.0, 356.0, 0.99),
+        tok("even", 380.0, 310.0, 490.0, 356.0, 0.99),
+        tok("when", 510.0, 310.0, 640.0, 356.0, 0.99),
+        tok("photographed", 660.0, 310.0, 950.0, 356.0, 0.99),
+        tok("closely", 180.0, 365.0, 340.0, 411.0, 0.99),
+        tok("by", 360.0, 365.0, 420.0, 411.0, 0.99),
+        tok("a", 440.0, 365.0, 470.0, 411.0, 0.99),
+        tok("smartphone", 490.0, 365.0, 760.0, 411.0, 0.99),
+    ];
+    assert!(detect_borderless_tables(&prose_tokens, 1200, 1600, &[]).is_empty());
+}
+
+#[test]
+fn consensus_column_bands_preserves_wide_primary_gutter_over_optional_prefix() {
+    use pdf_table_extractor::cv_tables::find_consensus_column_bands;
+
+    // 6 rows: left description [100..250], wide 180px primary gutter [250..430], optional "USD"
+    // on only 2 of 6 rows [430..470], narrower 35px gutter [470..505], right amount [505..590].
+    let lines = vec![
+        vec![
+            tok("Item 1", 100.0, 100.0, 250.0, 128.0, 0.99),
+            tok("USD", 430.0, 100.0, 470.0, 128.0, 0.99),
+            tok("10.00", 505.0, 100.0, 590.0, 128.0, 0.99),
+        ],
+        vec![
+            tok("Item 2", 100.0, 140.0, 250.0, 168.0, 0.99),
+            tok("20.00", 505.0, 140.0, 590.0, 168.0, 0.99),
+        ],
+        vec![
+            tok("Item 3", 100.0, 180.0, 250.0, 208.0, 0.99),
+            tok("USD", 430.0, 180.0, 470.0, 208.0, 0.99),
+            tok("30.00", 505.0, 180.0, 590.0, 208.0, 0.99),
+        ],
+        vec![
+            tok("Item 4", 100.0, 220.0, 250.0, 248.0, 0.99),
+            tok("40.00", 505.0, 220.0, 590.0, 248.0, 0.99),
+        ],
+        vec![
+            tok("Item 5", 100.0, 260.0, 250.0, 288.0, 0.99),
+            tok("50.00", 505.0, 260.0, 590.0, 288.0, 0.99),
+        ],
+        vec![
+            tok("Item 6", 100.0, 300.0, 250.0, 328.0, 0.99),
+            tok("60.00", 505.0, 300.0, 590.0, 328.0, 0.99),
+        ],
+    ];
+    let bands = find_consensus_column_bands(&lines, 30.0, 20.0, 0.20, 0.50);
+    assert_eq!(bands.len(), 2);
+    // Split must occur in the wide primary gutter (x=250..430), keeping "USD" with the price side.
+    assert!(bands[0].1 <= 260.0);
+    assert!(bands[1].0 >= 420.0);
+}
+
+#[test]
+fn map_tokens_to_table_with_diagnostics_increments_prose_rejected_counter() {
+    use pdf_table_extractor::cv_tables::map_tokens_to_table_with_diagnostics;
+
+    let page = blank_page(1000, 1000);
+    let grid = DetectedGrid {
+        x1: 50,
+        y1: 100,
+        x2: 950,
+        y2: 400,
+        row_bounds: vec![100, 200, 300, 400],
+        col_bounds: vec![50, 500, 950],
+        has_borders: false,
+        cell_merges: Vec::new(),
+    };
+    let tokens = [
+        tok(
+            "this is a wrapped paragraph line",
+            60.0,
+            120.0,
+            460.0,
+            150.0,
+            0.99,
+        ),
+        tok(
+            "continuing smoothly in column two",
+            520.0,
+            120.0,
+            920.0,
+            150.0,
+            0.99,
+        ),
+        tok(
+            "another lowercase prose sentence here",
+            60.0,
+            220.0,
+            460.0,
+            250.0,
+            0.99,
+        ),
+        tok(
+            "more regular article words flowing",
+            520.0,
+            220.0,
+            920.0,
+            250.0,
+            0.99,
+        ),
+        tok(
+            "third wrapped paragraph line continuing",
+            60.0,
+            320.0,
+            460.0,
+            350.0,
+            0.99,
+        ),
+        tok(
+            "final column of continuous text",
+            520.0,
+            320.0,
+            920.0,
+            350.0,
+            0.99,
+        ),
+    ];
+    let mut rejected = 0usize;
+    let res = map_tokens_to_table_with_diagnostics(
+        &tokens,
+        &grid,
+        &page,
+        &MapTableOptions::default(),
+        Some(&mut rejected),
+    );
+    assert!(res.is_none());
+    assert_eq!(rejected, 1);
+}
+
+#[test]
+fn consensus_column_bands_handles_inverted_non_finite_and_extreme_coords() {
+    use pdf_table_extractor::cv_tables::find_consensus_column_bands;
+
+    let inverted_lines: Vec<Vec<OcrToken>> = (0..4)
+        .map(|row| {
+            let y = 100.0 + row as f32 * 30.0;
+            vec![
+                // Inverted token (x1 > x2) must never panic when building occupancy.
+                tok("Bad", 300.0, y, 100.0, y + 20.0, 0.99),
+                tok("Item", 60.0, y, 160.0, y + 20.0, 0.99),
+                tok("12.50", 340.0, y, 420.0, y + 20.0, 0.99),
+            ]
+        })
+        .collect();
+    let bands = find_consensus_column_bands(&inverted_lines, 24.0, 12.0, 0.25, 0.50);
+    assert_eq!(bands.len(), 2);
+
+    // Purely inverted / non-finite / extreme coordinates return empty cleanly without panicking.
+    let extreme_lines: Vec<Vec<OcrToken>> = (0..4)
+        .map(|row| {
+            let y = 100.0 + row as f32 * 30.0;
+            vec![
+                tok("A", f32::NEG_INFINITY, y, 100.0, y + 20.0, 0.99),
+                tok("B", -1.0e20, y, 1.0e20, y + 20.0, 0.99),
+                tok("C", f32::NAN, y, 200.0, y + 20.0, 0.99),
+            ]
+        })
+        .collect();
+    assert!(find_consensus_column_bands(&extreme_lines, 24.0, 12.0, 0.25, 0.50).is_empty());
+}

@@ -61,7 +61,7 @@ Or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-pdf-to-csv-table-extractor = "0.1"
+pdf-to-csv-table-extractor = "0.2"
 ```
 
 Import from `pdf_table_extractor`:

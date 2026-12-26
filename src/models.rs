@@ -1056,6 +1056,12 @@ pub struct ExtractionResult {
     pub native_text_pages: usize,
     pub ocr_pages: usize,
     pub layout_pages: usize,
+    pub ocr_invoked_pages: usize,
+    pub ocr_token_count: usize,
+    pub zero_table_fallback_pages: usize,
+    pub borderless_prose_rejected: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub layout_label_counts: BTreeMap<String, usize>,
     pub detected_ocr_lang: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub ocr_lang_uncertain: bool,
@@ -1082,6 +1088,11 @@ impl Default for ExtractionResult {
             native_text_pages: 0,
             ocr_pages: 0,
             layout_pages: 0,
+            ocr_invoked_pages: 0,
+            ocr_token_count: 0,
+            zero_table_fallback_pages: 0,
+            borderless_prose_rejected: 0,
+            layout_label_counts: BTreeMap::new(),
             detected_ocr_lang: None,
             ocr_lang_uncertain: false,
             rotated_pages: BTreeMap::new(),
@@ -1175,10 +1186,32 @@ impl ExtractionResult {
         );
         map.insert("ocr_pages".into(), serde_json::json!(self.ocr_pages));
         map.insert("layout_pages".into(), serde_json::json!(self.layout_pages));
+        map.insert(
+            "ocr_invoked_pages".into(),
+            serde_json::json!(self.ocr_invoked_pages),
+        );
+        map.insert(
+            "ocr_token_count".into(),
+            serde_json::json!(self.ocr_token_count),
+        );
+        map.insert(
+            "zero_table_fallback_pages".into(),
+            serde_json::json!(self.zero_table_fallback_pages),
+        );
+        map.insert(
+            "borderless_prose_rejected".into(),
+            serde_json::json!(self.borderless_prose_rejected),
+        );
         map.insert("warnings".into(), serde_json::json!(self.warnings));
         map.insert("reconciliation".into(), serde_json::json!(reconciliation));
         map.insert("quality".into(), serde_json::json!(quality));
         map.insert("tables".into(), serde_json::Value::Array(tables));
+        if !self.layout_label_counts.is_empty() {
+            map.insert(
+                "layout_label_counts".into(),
+                serde_json::json!(self.layout_label_counts),
+            );
+        }
         if let Some(lang) = &self.detected_ocr_lang {
             map.insert("detected_ocr_lang".into(), serde_json::json!(lang));
         }

@@ -531,6 +531,71 @@ fn enum_serde_representations_and_page_image_error_types() {
 }
 
 #[test]
+fn extraction_result_layout_diagnostics_serialization() {
+    use pdf_table_extractor::exporter::build_manifest;
+    use std::collections::BTreeMap;
+
+    let res = ExtractionResult {
+        source_pdf: "photo.jpg".into(),
+        total_pages: 1,
+        processed_pages: vec![1],
+        ocr_pages: 1,
+        layout_pages: 1,
+        ocr_invoked_pages: 1,
+        ocr_token_count: 42,
+        zero_table_fallback_pages: 1,
+        borderless_prose_rejected: 2,
+        layout_label_counts: BTreeMap::from([
+            ("picture".to_owned(), 1usize),
+            ("text".to_owned(), 2usize),
+        ]),
+        ..Default::default()
+    };
+    assert_eq!(res.ocr_invoked_pages, 1);
+    assert_eq!(res.ocr_token_count, 42);
+    assert_eq!(res.zero_table_fallback_pages, 1);
+    assert_eq!(res.borderless_prose_rejected, 2);
+    assert_eq!(
+        res.layout_label_counts,
+        BTreeMap::from([("picture".to_owned(), 1), ("text".to_owned(), 2)])
+    );
+
+    let as_dict = res.to_dict();
+    assert_eq!(as_dict["ocr_invoked_pages"], 1);
+    assert_eq!(as_dict["ocr_token_count"], 42);
+    assert_eq!(as_dict["zero_table_fallback_pages"], 1);
+    assert_eq!(as_dict["borderless_prose_rejected"], 2);
+    assert_eq!(
+        as_dict["layout_label_counts"],
+        serde_json::json!({ "picture": 1, "text": 2 })
+    );
+
+    let manifest = build_manifest(&res, None);
+    let manifest_json = serde_json::to_value(&manifest).expect("serialize manifest");
+    assert_eq!(manifest_json["ocr_invoked_pages"], 1);
+    assert_eq!(manifest_json["ocr_token_count"], 42);
+    assert_eq!(manifest_json["zero_table_fallback_pages"], 1);
+    assert_eq!(manifest_json["borderless_prose_rejected"], 2);
+    assert_eq!(
+        manifest_json["layout_label_counts"],
+        serde_json::json!({ "picture": 1, "text": 2 })
+    );
+
+    let default_res = ExtractionResult {
+        source_pdf: "digital.pdf".into(),
+        total_pages: 1,
+        processed_pages: vec![1],
+        ..Default::default()
+    };
+    assert_eq!(default_res.ocr_invoked_pages, 0);
+    assert!(default_res.layout_label_counts.is_empty());
+    assert!(default_res.to_dict().get("layout_label_counts").is_none());
+    let default_manifest_json =
+        serde_json::to_value(build_manifest(&default_res, None)).expect("serialize manifest");
+    assert!(default_manifest_json.get("layout_label_counts").is_none());
+}
+
+#[test]
 fn write_bytes_atomic_creates_dirs_overwrites_and_cleans_up() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let target = dir.path().join("nested").join("dir").join("out.csv");

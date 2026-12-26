@@ -83,6 +83,7 @@ When the cancel closure returns `true`, extraction stops mid-page and returns `E
 - `result.export_zip(zip_path, None)` writes a `.zip` bundle atomically.
 - `export_result_zip_bytes(&result, &opts)` returns an in-memory `Vec<u8>` ZIP archive without touching disk.
 - `group.to_csv_string(&csv_opts)`, `group.to_markdown()`, `group.to_records()`, and `group.to_json(true)` serialize individual table groups directly.
+- Zero-PII telemetry fields on `ExtractionResult` and `ExtractionManifest` expose `ocr_invoked_pages`, `ocr_token_count`, `zero_table_fallback_pages`, `borderless_prose_rejected`, and `layout_label_counts` without logging document contents.
 
 ## Runtime, layout, and language APIs
 
