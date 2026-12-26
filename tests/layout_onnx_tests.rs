@@ -68,7 +68,7 @@ fn pinned_specs_use_rust_release_urls_and_exact_sha256_digests() {
 
     assert_eq!(
         DEFAULT_LAYOUT_BASE_URL,
-        "https://github.com/vitali84/pdf-to-csv-rust/releases/download/layout-models-v1"
+        "https://github.com/vitali84/pdf-to-csv-table-extractor-rust/releases/download/layout-models-v1"
     );
 
     let ori = layout_model_spec(LayoutModelKey::Ori);
@@ -81,7 +81,7 @@ fn pinned_specs_use_rust_release_urls_and_exact_sha256_digests() {
     assert_eq!(ori.env_var, "PDF2CSV_ORI_MODEL");
     assert_eq!(
         ori.default_url,
-        "https://github.com/vitali84/pdf-to-csv-rust/releases/download/layout-models-v1/pp_lcnet_doc_ori.onnx"
+        "https://github.com/vitali84/pdf-to-csv-table-extractor-rust/releases/download/layout-models-v1/pp_lcnet_doc_ori.onnx"
     );
 
     let layout = layout_model_spec(LayoutModelKey::Layout);
@@ -94,7 +94,7 @@ fn pinned_specs_use_rust_release_urls_and_exact_sha256_digests() {
     assert_eq!(layout.env_var, "PDF2CSV_LAYOUT_MODEL");
     assert_eq!(
         layout.default_url,
-        "https://github.com/vitali84/pdf-to-csv-rust/releases/download/layout-models-v1/docling_layout_egret_medium.onnx"
+        "https://github.com/vitali84/pdf-to-csv-table-extractor-rust/releases/download/layout-models-v1/docling_layout_egret_medium.onnx"
     );
 
     let layout_fp32 = layout_model_spec(LayoutModelKey::LayoutFp32);
@@ -110,7 +110,7 @@ fn pinned_specs_use_rust_release_urls_and_exact_sha256_digests() {
     assert_eq!(layout_fp32.env_var, "PDF2CSV_LAYOUT_MODEL");
     assert_eq!(
         layout_fp32.default_url,
-        "https://github.com/vitali84/pdf-to-csv-rust/releases/download/layout-models-v1/docling_layout_egret_medium_fp32.onnx"
+        "https://github.com/vitali84/pdf-to-csv-table-extractor-rust/releases/download/layout-models-v1/docling_layout_egret_medium_fp32.onnx"
     );
 
     for spec in [ori, layout, layout_fp32] {

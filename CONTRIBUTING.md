@@ -9,8 +9,8 @@ Read [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) and [SECURITY.md](SECURITY.md) bef
 Requires Rust `1.92+` (Edition `2024`):
 
 ```bash
-git clone https://github.com/vitali84/pdf-to-csv-rust.git
-cd pdf-to-csv-rust
+git clone https://github.com/vitali84/pdf-to-csv-table-extractor-rust.git
+cd pdf-to-csv-table-extractor-rust
 cargo build --release
 ```
 
@@ -73,7 +73,7 @@ cargo bench --bench benchmark -- --text-source ocr --json benchmarks/results.jso
 
 ## Reporting Bugs
 
-Open an issue at https://github.com/vitali84/pdf-to-csv-rust/issues and include:
+Open an issue at https://github.com/vitali84/pdf-to-csv-table-extractor-rust/issues and include:
 - Output of `pdf2csv-tables doctor`
 - The CLI command or minimal Rust snippet you ran
 - Whether the PDF is digital vector, scanned image-only, or hybrid/stamped (plus a redacted sample page if possible)

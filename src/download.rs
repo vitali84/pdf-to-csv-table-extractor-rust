@@ -348,7 +348,7 @@ fn shared_https_agent() -> &'static ureq::Agent {
             .max_redirects(MAX_REDIRECTS)
             .max_redirects_will_error(true)
             .save_redirect_history(true)
-            .user_agent("pdf-to-csv-rust")
+            .user_agent("pdf-to-csv-table-extractor")
             .timeout_connect(Some(Duration::from_secs(CONNECT_TIMEOUT_SECS)))
             .timeout_per_read(Some(Duration::from_secs(READ_TIMEOUT_SECS)))
             .timeout_global(Some(Duration::from_secs(GLOBAL_TIMEOUT_SECS)))

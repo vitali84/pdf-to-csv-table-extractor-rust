@@ -12,7 +12,7 @@ Security fixes are released on the latest minor release line on [crates.io](http
 
 Do not open public GitHub issues for security vulnerabilities. Report them privately via GitHub Security Advisories:
 
-- Private advisory: https://github.com/vitali84/pdf-to-csv-rust/security/advisories/new
+- Private advisory: https://github.com/vitali84/pdf-to-csv-table-extractor-rust/security/advisories/new
 
 Include:
 - A description of the vulnerability and its impact.

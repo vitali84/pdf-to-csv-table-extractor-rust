@@ -2,8 +2,8 @@
 
 [![Crates.io](https://img.shields.io/crates/v/pdf-to-csv-table-extractor)](https://crates.io/crates/pdf-to-csv-table-extractor)
 [![docs.rs](https://img.shields.io/docsrs/pdf-to-csv-table-extractor)](https://docs.rs/pdf-to-csv-table-extractor)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/vitali84/pdf-to-csv-rust/blob/main/LICENSE)
-[![CI](https://github.com/vitali84/pdf-to-csv-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/vitali84/pdf-to-csv-rust/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/vitali84/pdf-to-csv-table-extractor-rust/blob/main/LICENSE)
+[![CI](https://github.com/vitali84/pdf-to-csv-table-extractor-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/vitali84/pdf-to-csv-table-extractor-rust/actions/workflows/ci.yml)
 
 Standalone, local Rust library (`pdf_to_csv`) and CLI (`pdf2csv-tables`) for extracting tables from digital PDFs, scanned PDFs, and raster images into schema-matched CSVs, ZIP bundles, Markdown, JSON, and structured records — with **no Python, Java, Ghostscript, Poppler, Tesseract, or pre-installed C/C++ OpenCV libraries required**.
 
@@ -278,7 +278,7 @@ cargo bench --bench benchmark -- --device rocm --gpu-id 0 --strict-device --text
 
 Native shared libraries (`libpdfium` and `libonnxruntime`) and ONNX models download on demand over HTTPS with strict redirect-downgrade checks, byte caps, atomic replacement, and SHA-256 verification into `<lang_dir>` (default standalone path: `<data_dir>/pdf-to-csv/languages`, e.g. `~/.local/share/pdf-to-csv/languages` on Linux). Prebuilt ONNX Runtime downloads are pinned for Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows (`x86_64`); other targets (such as Windows `aarch64`) can point `ORT_DYLIB_PATH` to a local ONNX Runtime shared library.
 
-- **Layout release assets:** Orientation and visual layout ONNX models download from `https://github.com/vitali84/pdf-to-csv-rust/releases/download/layout-models-v1/<filename>`. Override the base URL with `PDF2CSV_LAYOUT_BASE_URL` or point directly to local `.onnx` files with `PDF2CSV_LAYOUT_MODEL` and `PDF2CSV_ORI_MODEL`.
+- **Layout release assets:** Orientation and visual layout ONNX models download from `https://github.com/vitali84/pdf-to-csv-table-extractor-rust/releases/download/layout-models-v1/<filename>`. Override the base URL with `PDF2CSV_LAYOUT_BASE_URL` or point directly to local `.onnx` files with `PDF2CSV_LAYOUT_MODEL` and `PDF2CSV_ORI_MODEL`.
 - **Offline execution:** Pre-populate caches with `pdf2csv-tables runtime install`, `pdf2csv-tables layout install`, and `pdf2csv-tables languages install <codes...>`, then run with `PDF2CSV_OFFLINE=1` to forbid any network requests.
 
 ### Environment Variables

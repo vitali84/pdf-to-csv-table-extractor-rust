@@ -27,8 +27,7 @@ use crate::ort_session::{
 use crate::runtime::{env_override_path, expand_user_path};
 
 /// Default base URL hosting custom layout and orientation ONNX models.
-pub const DEFAULT_LAYOUT_BASE_URL: &str =
-    "https://github.com/vitali84/pdf-to-csv-rust/releases/download/layout-models-v1";
+pub const DEFAULT_LAYOUT_BASE_URL: &str = "https://github.com/vitali84/pdf-to-csv-table-extractor-rust/releases/download/layout-models-v1";
 
 /// Minimum confidence for `PP-LCNet_x1_0_doc_ori` before falling back to OCR orientation probing.
 pub const ORI_CONFIDENCE_THRESHOLD: f32 = 0.70;
@@ -162,7 +161,7 @@ pub struct LayoutModelSpec {
 const ORI_MODEL_SPEC: LayoutModelSpec = LayoutModelSpec {
     key: LayoutModelKey::Ori,
     filename: "pp_lcnet_doc_ori.onnx",
-    default_url: "https://github.com/vitali84/pdf-to-csv-rust/releases/download/layout-models-v1/pp_lcnet_doc_ori.onnx",
+    default_url: "https://github.com/vitali84/pdf-to-csv-table-extractor-rust/releases/download/layout-models-v1/pp_lcnet_doc_ori.onnx",
     sha256: "af9a0a4f317ff0709ce752067807f819cb15d883f8ecad89f28df1c6ee2d9c92",
     max_bytes: 16 * 1024 * 1024,
     env_var: "PDF2CSV_ORI_MODEL",
@@ -172,7 +171,7 @@ const ORI_MODEL_SPEC: LayoutModelSpec = LayoutModelSpec {
 const LAYOUT_MODEL_SPEC: LayoutModelSpec = LayoutModelSpec {
     key: LayoutModelKey::Layout,
     filename: "docling_layout_egret_medium.onnx",
-    default_url: "https://github.com/vitali84/pdf-to-csv-rust/releases/download/layout-models-v1/docling_layout_egret_medium.onnx",
+    default_url: "https://github.com/vitali84/pdf-to-csv-table-extractor-rust/releases/download/layout-models-v1/docling_layout_egret_medium.onnx",
     sha256: "5aacfb776ae319125ef4c84ab65bff8b34be9cd9ec87b40e34c6f6f4bfe621c5",
     max_bytes: 96 * 1024 * 1024,
     env_var: "PDF2CSV_LAYOUT_MODEL",
@@ -182,7 +181,7 @@ const LAYOUT_MODEL_SPEC: LayoutModelSpec = LayoutModelSpec {
 const LAYOUT_FP32_MODEL_SPEC: LayoutModelSpec = LayoutModelSpec {
     key: LayoutModelKey::LayoutFp32,
     filename: "docling_layout_egret_medium_fp32.onnx",
-    default_url: "https://github.com/vitali84/pdf-to-csv-rust/releases/download/layout-models-v1/docling_layout_egret_medium_fp32.onnx",
+    default_url: "https://github.com/vitali84/pdf-to-csv-table-extractor-rust/releases/download/layout-models-v1/docling_layout_egret_medium_fp32.onnx",
     sha256: "7861634ce106bd1d80534e6f62bf15512f4077ed9639b71cbadc54292860b79b",
     max_bytes: 128 * 1024 * 1024,
     env_var: "PDF2CSV_LAYOUT_MODEL",
