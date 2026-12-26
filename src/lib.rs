@@ -1,15 +1,17 @@
-//! Fast, lightweight, standalone Rust library for local PDF and image table extraction into
-//! schema-matched CSVs.
+//! Standalone Rust library (`pdf_table_extractor`) for local PDF and raster-image table extraction
+//! into schema-matched CSVs.
 //!
-//! `pdf_table_extractor` (published on crates.io as `pdf-to-csv-table-extractor`, paired with the
-//! `pdf2csv-tables` CLI) compiles to a single native binary with constant-RAM streaming and low
-//! memory overhead, extracting tables from digital PDFs, scanned PDFs, and raster images into
-//! schema-matched CSV files, ZIP archives, Markdown tables, JSON, and structured records — with no
-//! Python, PyTorch, Java, Ghostscript, Poppler, Tesseract, or C++ OpenCV dependency.
+//! Published on crates.io as `pdf-to-csv-table-extractor` alongside the `pdf2csv-tables` CLI, this
+//! crate compiles to a single native binary with constant-RAM page streaming and extracts tables
+//! from digital PDFs, scanned PDFs, and raster images into CSV files, ZIP archives, Markdown, JSON,
+//! and structured records — without Python, PyTorch, Java, Ghostscript, Poppler, Tesseract, or C++
+//! OpenCV.
 //!
-//! For Python workflows (`pandas` / `polars` DataFrames), see the sibling Python implementation on
+//! Full CLI, Docker, and GPU guides live at the
+//! [documentation site](https://vitali84.github.io/pdf-to-csv-table-extractor-rust/). For Python
+//! workflows (`pandas` / `polars` DataFrames), see the sibling Python package on
 //! [GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor) and
-//! [PyPI](https://pypi.org/project/pdf-to-csv-table-extractor/). A free web frontend runs at
+//! [PyPI](https://pypi.org/project/pdf-to-csv-table-extractor/). A web frontend runs at
 //! [tablecsv.com](https://tablecsv.com).
 //!
 //! # Quick Start

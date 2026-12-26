@@ -1,41 +1,44 @@
 # Installation
 
-Requires Rust `1.92+` (Edition `2024`) when building from source, or zero Rust toolchain when installing prebuilt binaries via `cargo-binstall`, Homebrew, GitHub Releases, or Docker.
+Building from source requires Rust 1.92+ (Edition 2024). Installing prebuilt binaries via Homebrew, `cargo-binstall`, GitHub Releases, or Docker requires no Rust toolchain.
 
-## Prebuilt CLI Binaries (No Compilation)
+## Prebuilt CLI binaries
 
-### 1. Homebrew (macOS Apple Silicon & Linux x86_64)
+### Homebrew (macOS Apple Silicon and Linux x86_64)
 
 ```bash
 brew install vitali84/tap/pdf2csv-tables
 ```
 
-### 2. `cargo-binstall` (Linux, macOS, Windows)
+### cargo-binstall (Linux, macOS, and Windows)
 
 ```bash
 cargo binstall pdf-to-csv-table-extractor
 ```
 
-### 3. Direct Archive Download (GitHub Releases)
+### Direct download from GitHub Releases
 
-Download prebuilt `pdf2csv-tables` binaries and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/vitali84/pdf-to-csv-table-extractor-rust/releases/latest):
+Download prebuilt `pdf2csv-tables` archives and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/vitali84/pdf-to-csv-table-extractor-rust/releases/latest):
 
-- `pdf2csv-tables-v<ver>-x86_64-unknown-linux-gnu.tar.gz` (compiled with `cuda,migraphx,rocm`)
-- `pdf2csv-tables-v<ver>-aarch64-apple-darwin.tar.gz` (compiled with `coreml`)
-- `pdf2csv-tables-v<ver>-x86_64-pc-windows-msvc.zip` (compiled with `cuda,directml`)
+- `pdf2csv-tables-v<ver>-x86_64-unknown-linux-gnu.tar.gz` (`cuda,migraphx,rocm`)
+- `pdf2csv-tables-v<ver>-aarch64-apple-darwin.tar.gz` (`coreml`)
+- `pdf2csv-tables-v<ver>-x86_64-pc-windows-msvc.zip` (`cuda,directml`)
 
-### 4. Docker / GHCR
+### Docker (GHCR)
 
 ```bash
-docker run --rm -v "$PWD:/data" ghcr.io/vitali84/pdf-to-csv-table-extractor-rust:latest extract /data/report.pdf -o /data/out
+docker run --rm -u "$(id -u):$(id -g)" -e PDF2CSV_OFFLINE=1 \
+  -v "$PWD:/data" \
+  ghcr.io/vitali84/pdf-to-csv-table-extractor-rust:latest \
+  extract /data/report.pdf -o /data/out
 ```
 
-See [Docker & Offline Deployment](docker.md) for CPU, CUDA, and ROCm builds and `docker-compose.yml`.
+See [Docker and offline use](docker.md) for CPU, CUDA, and ROCm builds and `docker-compose.yml`.
 
 ## Build CLI from crates.io
 
 ```bash
-# Default features (dynamic CUDA / MIGraphX / ROCm EP bindings)
+# Default features (dynamic CUDA, MIGraphX, and ROCm EP bindings)
 cargo install pdf-to-csv-table-extractor
 
 # CPU-only build (smaller compile surface)
@@ -48,7 +51,7 @@ cargo install pdf-to-csv-table-extractor --no-default-features --features coreml
 cargo install pdf-to-csv-table-extractor --no-default-features --features cuda,directml
 ```
 
-## Add as a Rust Library Dependency
+## Add as a Rust library
 
 ```bash
 cargo add pdf-to-csv-table-extractor
@@ -61,15 +64,15 @@ Or in `Cargo.toml`:
 pdf-to-csv-table-extractor = "0.1"
 ```
 
-The Rust library module name is `pdf_table_extractor`:
+Import from `pdf_table_extractor`:
 
 ```rust
 use pdf_table_extractor::{ExtractionConfig, InputSource, extract_tables};
 ```
 
-### Cargo Features
+### Cargo features
 
-| Feature | Default | Execution Provider | Platform |
+| Feature | Default | Execution provider | Platform |
 | :--- | :---: | :--- | :--- |
 | `cuda` | Yes | `CUDAExecutionProvider` (NVIDIA CUDA 12 + cuDNN) | Linux / Windows x86_64 |
 | `migraphx` | Yes | `MIGraphXExecutionProvider` (AMD ROCm + MIGraphX) | Linux x86_64 |
@@ -78,9 +81,9 @@ use pdf_table_extractor::{ExtractionConfig, InputSource, extract_tables};
 | `directml` | No | `DmlExecutionProvider` (DirectX 12 GPU) | Windows |
 | *(none)* | — | `CPUExecutionProvider` (`--no-default-features`) | All platforms |
 
-## Pre-Warming Native Runtimes & Models (Offline Setup)
+## Offline pre-warming
 
-Native shared libraries (`libpdfium`, `libonnxruntime`) and ONNX models download lazily on first use with HTTPS redirect checks and SHA-256 verification into `<data_dir>/pdf-to-csv-table-extractor-rust/languages` (override via `PDF2CSV_LANG_DIR`). To pre-warm for air-gapped or offline execution:
+Native shared libraries (`libpdfium`, `libonnxruntime`) and ONNX models download on demand over HTTPS with SHA-256 verification into `<data_dir>/pdf-to-csv-table-extractor-rust/languages` (override via `PDF2CSV_LANG_DIR`). Pre-warm them before air-gapped runs:
 
 ```bash
 pdf2csv-tables runtime install --variant cpu      # or cuda / migraphx

@@ -1,23 +1,25 @@
-# Docker & Offline Deployment
+# Docker and offline use
 
-The repository ships a multi-target [`Dockerfile`](https://github.com/vitali84/pdf-to-csv-table-extractor-rust/blob/main/Dockerfile) (`cpu`, `cuda`, `rocm`) and [`docker-compose.yml`](https://github.com/vitali84/pdf-to-csv-table-extractor-rust/blob/main/docker-compose.yml) that compile the single native `pdf2csv-tables` binary in a multi-stage Rust build and pre-warm `libpdfium`, `libonnxruntime`, layout/orientation ONNX models, and OCR language packs into `/opt/languages` (`chmod -R a+rX`) for offline non-root execution.
+The repository includes a multi-target [`Dockerfile`](https://github.com/vitali84/pdf-to-csv-table-extractor-rust/blob/main/Dockerfile) (`cpu`, `cuda`, `rocm`) and [`docker-compose.yml`](https://github.com/vitali84/pdf-to-csv-table-extractor-rust/blob/main/docker-compose.yml). The CPU image is 350 MB, contains the compiled native `pdf2csv-tables` binary, and pre-warms `libpdfium`, `libonnxruntime`, layout/orientation ONNX models, and OCR packs under `/opt/languages` (`a+rX`).
 
-## Prebuilt CPU Image (GitHub Container Registry)
+Because cached assets are verified read-only before acquiring any lock file, the image runs cleanly offline under `--read-only` and arbitrary non-root UIDs.
+
+## Prebuilt CPU image (GHCR)
 
 ```bash
 docker pull ghcr.io/vitali84/pdf-to-csv-table-extractor-rust:latest
 
-# Run offline under your host UID/GID (zero network calls)
-docker run --rm -u "$(id -u):$(id -g)" -e PDF2CSV_OFFLINE=1 \
+# Offline execution under host UID/GID with read-only root filesystem
+docker run --rm --read-only -u "$(id -u):$(id -g)" -e PDF2CSV_OFFLINE=1 \
   -v "$PWD:/data" \
   ghcr.io/vitali84/pdf-to-csv-table-extractor-rust:latest \
   extract /data/report.pdf -o /data/out
 ```
 
-## Building Targets Locally (`cpu`, `cuda`, `rocm`)
+## Building locally
 
 ```bash
-# Lightweight CPU image (default final stage; Debian bookworm-slim + single Rust binary)
+# Minimal CPU image (default final stage; Debian bookworm-slim + single Rust binary)
 docker build --target cpu -t pdf2csv-tables-rust:cpu .
 
 # NVIDIA CUDA 12 + cuDNN image (dynamic ORT CUDA EP + FP32 layout model)
@@ -30,14 +32,18 @@ docker build --target rocm -t pdf2csv-tables-rust:rocm .
 Customize pre-warmed models via build arguments:
 
 ```bash
-# Pre-warm multiple OCR languages into the image for offline --lang auto
-docker build --target cpu --build-arg PREWARM_LANGS="en de ru he ar" -t pdf2csv-tables-rust:multi .
+# Pre-warm multiple languages for offline --lang auto
+docker build --target cpu \
+  --build-arg PREWARM_LANGS="en de ru he ar" \
+  -t pdf2csv-tables-rust:multi .
 
-# Skip layout ONNX pre-warming for ultra-minimal pure-digital PDF containers
-docker build --target cpu --build-arg PREWARM_LAYOUT=0 -t pdf2csv-tables-rust:digital .
+# Skip layout ONNX pre-warming for pure-digital PDF containers
+docker build --target cpu \
+  --build-arg PREWARM_LAYOUT=0 \
+  -t pdf2csv-tables-rust:digital .
 ```
 
-## Docker Compose Profiles
+## Docker Compose profiles
 
 Place input files under `./data` and run:
 

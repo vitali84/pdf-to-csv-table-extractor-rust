@@ -2,15 +2,15 @@
 
 [Overview](overview.md)
 
-# User Guide
+# User guide
 
 - [Installation](installation.md)
-- [CLI Reference](cli.md)
-- [Rust Library API](api.md)
-- [Languages & GPU Acceleration](languages-gpu.md)
-- [Docker & Offline Deployment](docker.md)
+- [CLI reference](cli.md)
+- [Rust library API](api.md)
+- [Languages and GPU](languages-gpu.md)
+- [Docker and offline use](docker.md)
 
-# Performance & Releases
+# Performance and releases
 
-- [Benchmarks & Comparison](benchmarks.md)
+- [Benchmarks and comparison](benchmarks.md)
 - [Changelog](changelog.md)

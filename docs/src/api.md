@@ -1,8 +1,8 @@
-# Rust Library API (`pdf_table_extractor`)
+# Rust library API
 
-For full type and function signatures, see the generated API documentation on [docs.rs/pdf-to-csv-table-extractor](https://docs.rs/pdf-to-csv-table-extractor).
+Full type and function signatures live on [docs.rs/pdf-to-csv-table-extractor](https://docs.rs/pdf-to-csv-table-extractor).
 
-## Quick Start
+## Quick start
 
 ```rust
 use pdf_table_extractor::{
@@ -34,26 +34,27 @@ fn main() -> pdf_table_extractor::Result<()> {
     for group in &result.groups {
         let _records = group.to_records();   // Vec<BTreeMap<String, String>>
         let _columns = group.to_columns();   // BTreeMap<String, Vec<String>>
-        let _markdown = group.to_markdown(); // GFM table string
+        let _markdown = group.to_markdown(); // GFM table
         let _json = group.to_json(true)?;
     }
 
-    // Passing `None` inherits delimiter, number format, UTF-8 BOM, and formula_guard from `config`.
+    // `None` inherits delimiter, number format, UTF-8 BOM, and formula_guard from `config`.
     result.export_csvs("output", None)?;
     Ok(())
 }
 ```
 
-## Input Sources (`InputSource`)
+## Input sources
 
-`extract_tables` accepts:
-- `InputSource::Path(PathBuf)` — single PDF file, single raster image (`.png`, `.jpg`, `.jpeg`, `.webp`, `.tif`, `.tiff`, `.bmp`), or directory of images
-- `InputSource::Paths(Vec<PathBuf>)` — ordered list of images treated as pages of one document
-- `InputSource::Bytes(&[u8])` — raw in-memory PDF or raster image bytes (convenient for HTTP services and S3/blob pipelines)
+`extract_tables` accepts three `InputSource` variants:
 
-## Progress Callbacks & Cooperative Cancellation
+- `InputSource::Path(PathBuf)` — a PDF file, raster image (`.png`, `.jpg`, `.jpeg`, `.webp`, `.tif`, `.tiff`, `.bmp`), or image directory.
+- `InputSource::Paths(Vec<PathBuf>)` — an ordered list of image files treated as pages of one document.
+- `InputSource::Bytes(&[u8])` — in-memory PDF or raster image bytes for HTTP services and object-storage pipelines.
 
-Use `extract_tables_with_progress` or `extract_tables_with_cancel` for long multi-page jobs:
+## Progress callbacks and cancellation
+
+Use `extract_tables_with_progress` or `extract_tables_with_cancel` for long jobs:
 
 ```rust
 use std::sync::Arc;
@@ -74,17 +75,17 @@ fn run_with_cancel(path: &str, cancelled: Arc<AtomicBool>) -> pdf_table_extracto
 }
 ```
 
-When the cancel closure returns `true`, extraction aborts cleanly mid-page and returns `Err(PdfToCsvError::Cancelled)`.
+When the cancel closure returns `true`, extraction stops mid-page and returns `Err(PdfToCsvError::Cancelled)`.
 
-## Exporting CSVs, ZIPs, and Customizing Output
+## Exporting CSVs, ZIPs, and records
 
-- `result.export_csvs(dir, None)` writes one RFC 4180 CSV per logical `TableGroup` plus `<stem>_manifest.json`, inheriting `csv_delimiter`, `normalize_numbers`, `utf8_bom`, and `formula_guard` from `ExtractionConfig`.
+- `result.export_csvs(dir, None)` writes one RFC 4180 CSV per logical `TableGroup` plus `<stem>_manifest.json`.
 - `result.export_zip(zip_path, None)` writes a `.zip` bundle atomically.
 - `export_result_zip_bytes(&result, &opts)` returns an in-memory `Vec<u8>` ZIP archive without touching disk.
-- `group.to_csv_string(&csv_opts)` / `group.to_markdown()` / `group.to_records()` / `group.to_json(true)` serialize individual table groups directly.
+- `group.to_csv_string(&csv_opts)`, `group.to_markdown()`, `group.to_records()`, and `group.to_json(true)` serialize individual table groups directly.
 
-## Managing Runtimes, Layout Models, and Languages Programmatically
+## Runtime, layout, and language APIs
 
-- Hardware & runtime probing: `probe_hardware`, `resolve_accelerator`, `install_runtimes`, `get_runtime_status`, `init_ort_once`.
-- Layout ONNX management: `install_layout_models`, `get_layout_status`, `remove_layout_models`.
+- Hardware and runtime: `probe_hardware`, `resolve_accelerator`, `install_runtimes`, `get_runtime_status`, `init_ort_once`.
+- Layout ONNX models: `install_layout_models`, `get_layout_status`, `remove_layout_models`.
 - Language packs: `list_languages`, `install_language`, `add_custom_language`, `install_language_pack_from_path`, `remove_language`.

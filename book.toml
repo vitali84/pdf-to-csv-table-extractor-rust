@@ -12,6 +12,7 @@ create-missing = false
 [output.html]
 default-theme = "rust"
 preferred-dark-theme = "coal"
+additional-css = ["docs/theme/custom.css"]
 git-repository-url = "https://github.com/vitali84/pdf-to-csv-table-extractor-rust"
 edit-url-template = "https://github.com/vitali84/pdf-to-csv-table-extractor-rust/edit/main/{path}"
 site-url = "/pdf-to-csv-table-extractor-rust/"

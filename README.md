@@ -2,15 +2,23 @@
 
 [![Crates.io](https://img.shields.io/crates/v/pdf-to-csv-table-extractor)](https://crates.io/crates/pdf-to-csv-table-extractor)
 [![docs.rs](https://img.shields.io/docsrs/pdf-to-csv-table-extractor)](https://docs.rs/pdf-to-csv-table-extractor)
-[![Guide](https://img.shields.io/badge/docs-guide-blue.svg)](https://vitali84.github.io/pdf-to-csv-table-extractor-rust/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/vitali84/pdf-to-csv-table-extractor-rust/blob/main/LICENSE)
+[![Guide](https://img.shields.io/badge/docs-guide-b34a1c.svg)](https://vitali84.github.io/pdf-to-csv-table-extractor-rust/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-575046.svg)](https://github.com/vitali84/pdf-to-csv-table-extractor-rust/blob/main/LICENSE)
 [![CI](https://github.com/vitali84/pdf-to-csv-table-extractor-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/vitali84/pdf-to-csv-table-extractor-rust/actions/workflows/ci.yml)
 
-Fast, lightweight, standalone library (`pdf_table_extractor`) and CLI (`pdf2csv-tables`) written in Rust for extracting tables from digital PDFs, scanned PDFs, and raster images into schema-matched CSVs, ZIP bundles, Markdown, JSON, and structured records — compiled to a single native binary with **low memory usage, constant-RAM streaming, and no Python, PyTorch, Java, Ghostscript, Poppler, Tesseract, or C++ OpenCV required**.
+Standalone Rust library (`pdf_table_extractor`) and single-binary CLI (`pdf2csv-tables`) for extracting tables from digital PDFs, scanned PDFs, and raster images into schema-matched CSVs, ZIP archives, Markdown, JSON, and structured records. Compiles to one native binary with constant-RAM page streaming and no Python, PyTorch, Java, Ghostscript, Poppler, Tesseract, or C++ OpenCV dependency.
 
-Digital PDF pages read word coordinates directly from the PDF text layer via dynamically loaded PDFium with zero ML overhead on clean bordered tables (up to **99 pages/s**, **20 ms** cold CLI runs, and **26%–55% lower peak RAM** than the Python implementation). Scanned PDFs, raster images, hybrid/stamped pages, borderless/booktabs tables, and pages with broken `/ToUnicode` font maps run compact ONNX document orientation (`pp_lcnet_doc_ori.onnx`, ~6.8 MB), visual page-element layout detection (`docling_layout_egret_medium`, ~40.4 MB INT8 on CPU / ~78.5 MB FP32 on GPU), pure-Rust grid extraction, and ROI-scoped RapidOCR (`PP-OCRv6`/`v5`/`v4` plus built-in Hebrew `SVTRv2` and 4 RTL scripts). Schema-compatible tables across pages merge into one CSV; unrelated tables export separately.
+Clean digital PDF pages read word coordinates directly from PDFium with zero ML overhead (up to 99 pages/s, 20 ms cold CLI runs, and 26%–55% lower peak RAM than Python). Scans, raster images, hybrid/stamped pages, borderless tables, and broken `/ToUnicode` font maps route through compact ONNX orientation (6.8 MB), visual layout detection (40.4 MB INT8 on CPU / 78.5 MB FP32 on GPU), pure-Rust grid extraction, and ROI-scoped RapidOCR across 51 languages and 4 RTL scripts. Matching tables merge across pages into one CSV; unrelated tables export separately.
 
-Looking for Python (`pandas` / `polars` DataFrames, `pip` / `uvx`)? See the sibling Python implementation on [GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor), [PyPI](https://pypi.org/project/pdf-to-csv-table-extractor/), and [Read the Docs](https://pdf-to-csv-table-extactor.readthedocs.io/en/latest/). A free browser frontend runs at [tablecsv.com](https://tablecsv.com), with technical notes at [tablecsv.com/blog](https://tablecsv.com/blog).
+For Python workflows (`pandas` / `polars` DataFrames, `pip` / `uvx`), see the sibling Python package on [GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor), [PyPI](https://pypi.org/project/pdf-to-csv-table-extractor/), and [Read the Docs](https://pdf-to-csv-table-extactor.readthedocs.io/en/latest/). A browser frontend runs at [tablecsv.com](https://tablecsv.com), with technical notes at [tablecsv.com/blog](https://tablecsv.com/blog).
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/vitali84/pdf-to-csv-table-extractor-rust/main/docs/src/images/pipeline-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/vitali84/pdf-to-csv-table-extractor-rust/main/docs/src/images/pipeline-light.svg" />
+    <img src="https://raw.githubusercontent.com/vitali84/pdf-to-csv-table-extractor-rust/main/docs/src/images/pipeline-light.svg" alt="pdf-to-csv-table-extractor pipeline: streaming PDFium and image loader, zero-ML digital fast path vs ONNX orientation, visual layout and ROI RapidOCR branch, page-ordered schema merge, and structured CSV exports" width="820" />
+  </picture>
+</p>
 
 ---
 
@@ -208,57 +216,57 @@ How runtime routing behaves:
 
 ## Benchmarks
 
-All CPU numbers below were measured locally with the standalone Rust benchmark harness (`benches/benchmark.rs`) on an **`Intel Core Ultra 7 270K Plus`** (24 cores, Linux x86_64), Rust `1.100.1` (`--release`), ONNX Runtime `1.31.1` (`CPUExecutionProvider`), 250 DPI, warm steady-state median of 3 runs (`workers = 0` auto). Per-sample flags match the sibling Python benchmark suite (`--no-borderless` for `background_checks.pdf` and `warn_report.pdf`; `--pdf-mode embedded --deskew` for `foo_scanned.pdf`).
+Measured locally with `benches/benchmark.rs` on an **Intel Core Ultra 7 270K Plus** (24 cores, Linux x86_64), Rust 1.100.1 (`--release`), ONNX Runtime 1.31.1 (`CPUExecutionProvider`), 250 DPI, warm steady-state median of 3 runs (`workers = 0` auto). Sample flags match the sibling Python benchmark suite (`--no-borderless` for `background_checks.pdf` and `warn_report.pdf`; `--pdf-mode embedded --deskew` for `foo_scanned.pdf`).
 
-### 1. Rust CPU Performance (`--text-source auto` vs. forced `--text-source ocr`)
+### CPU performance
 
-| Sample | Pages | Tables | Rows | `--text-source auto` | Forced CPU OCR (`--text-source ocr`) | Notes |
-| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `multiple_tables.pdf` (2 tables + prose) | 1 | 2 | 10 | **27.6 ms** (36.2 p/s) | **634.2 ms** (1.58 p/s) | Digital fast path (`layout=0` in auto; `layout=1` in ocr) |
-| `foo.pdf` (prose + 7-col table) | 1 | 1 | 5 | **30.7 ms** (32.6 p/s) | **718.0 ms** (1.39 p/s) | Digital fast path (`layout=0` in auto; `layout=1` in ocr) |
-| `twotables_1.pdf` (2 complex tables) | 1 | 2 | 5 | **35.5 ms** (28.2 p/s) | **1.29 s** (0.78 p/s) | Digital fast path (`layout=0` in auto; `layout=1` in ocr) |
-| `background_checks.pdf` (dense 56×25) | 1 | 1 | 56 | **45.5 ms** (22.0 p/s) | **3.16 s** (0.32 p/s) | Digital fast path (`--no-borderless`, `layout=0` in auto) |
-| `warn_report.pdf` (all 16 pages) | 16 | 2 | 643 | **161.7 ms** (98.9 p/s) | **12.39 s** (1.29 p/s) | Multi-page merge (`--no-borderless`, `workers=0` auto) |
-| `foo_scanned.pdf` (tilted JPEG scan) | 1 | 1 | 5 | **682.5 ms** (1.47 p/s) | **697.6 ms** (1.43 p/s) | Image-only scan (`--pdf-mode embedded`, `doc_ori` + layout + ROI OCR) |
+| Sample | Pages | Tables | Rows | Auto mode | Forced OCR | Notes |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `multiple_tables.pdf` | 1 | 2 | 10 | **27.6&nbsp;ms** (36.2&nbsp;p/s) | 634.2&nbsp;ms (1.58&nbsp;p/s) | 2 tables + prose; fast path |
+| `foo.pdf` | 1 | 1 | 5 | **30.7&nbsp;ms** (32.6&nbsp;p/s) | 718.0&nbsp;ms (1.39&nbsp;p/s) | Prose + 7-col table; fast path |
+| `twotables_1.pdf` | 1 | 2 | 5 | **35.5&nbsp;ms** (28.2&nbsp;p/s) | 1.29&nbsp;s (0.78&nbsp;p/s) | 2 complex tables; fast path |
+| `background_checks.pdf` | 1 | 1 | 56 | **45.5&nbsp;ms** (22.0&nbsp;p/s) | 3.16&nbsp;s (0.32&nbsp;p/s) | Dense 56×25 grid; fast path |
+| `warn_report.pdf` | 16 | 2 | 643 | **161.7&nbsp;ms** (98.9&nbsp;p/s) | 12.39&nbsp;s (1.29&nbsp;p/s) | Multi-page merge; auto workers |
+| `foo_scanned.pdf` | 1 | 1 | 5 | **682.5&nbsp;ms** (1.47&nbsp;p/s) | 697.6&nbsp;ms (1.43&nbsp;p/s) | Tilted scan; orientation + layout + OCR |
 
-### 2. Multi-Worker CPU Scaling (`samples/warn_report.pdf`, 16 pages, 643 rows, `--no-borderless`)
+### Multi-worker scaling (`warn_report.pdf`, 16 pages, 643 rows)
 
-| Workers | `--text-source auto` Median | `auto` Pages/s | `auto` Speedup | `--text-source ocr` Median | `ocr` Pages/s | `ocr` Speedup |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `1` (sequential) | 263.4 ms | 60.73 | 1.00× | 24.42 s | 0.66 | 1.00× |
-| `2` | 256.5 ms | 62.39 | 1.03× | 16.42 s | 0.97 | 1.49× |
-| `4` | 171.2 ms | 93.47 | 1.54× | 12.21 s | 1.31 | **2.00×** |
-| `0` (auto) | **161.3 ms** | **99.21** | **1.63×** | **12.42 s** | **1.29** | **1.97×** |
+| Workers | Auto median | Auto pages/s | Auto speedup | OCR median | OCR pages/s | OCR speedup |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1` (sequential) | 263.4&nbsp;ms | 60.73 | 1.00× | 24.42&nbsp;s | 0.66 | 1.00× |
+| `2` | 256.5&nbsp;ms | 62.39 | 1.03× | 16.42&nbsp;s | 0.97 | 1.49× |
+| `4` | 171.2&nbsp;ms | 93.47 | 1.54× | **12.21&nbsp;s** | **1.31** | **2.00×** |
+| `0` (auto) | **161.3&nbsp;ms** | **99.21** | **1.63×** | 12.42&nbsp;s | 1.29 | 1.97× |
 
-### 3. Cold-Start vs. Warm Latency & DPI Tradeoff (CPU, `--text-source auto`)
+### Cold start and DPI tradeoff
 
-- **Cold ONNX session init → warm steady-state:** `foo_scanned.pdf` (orientation + visual layout + RapidOCR Det/Rec initialization): `932.4 ms → 664.0 ms`. Pure-digital fast-path PDFs (`multiple_tables.pdf`) load zero ONNX sessions and finish in `~28 ms`.
+- **Cold ONNX session init to warm steady state:** `foo_scanned.pdf` (orientation + visual layout + RapidOCR Det/Rec): `932.4 ms → 664.0 ms`. Pure-digital fast-path PDFs (`multiple_tables.pdf`) load zero ONNX sessions and finish in `~28 ms`.
 - **DPI vs. accuracy (`warn_report.pdf` pages 1–3, `--no-borderless`):** `150 DPI`: `45.4 ms` (122 rows), `200 DPI`: `85.6 ms` (122 rows), `250 DPI`: `49.6 ms` (122 rows; triggers the 200-DPI grayscale pure-digital fast path at default `dpi=250`).
 
-### 4. Rust vs. Python Implementation Comparison (Same Hardware, CPU)
+### Rust vs. Python comparison
 
-Measured side-by-side on the exact same `Intel Core Ultra 7 270K Plus` host against the sibling Python [`pdf-to-csv-table-extractor`](https://github.com/vitali84/pdf-to-csv-table-extactor) ([PyPI](https://pypi.org/project/pdf-to-csv-table-extractor/), `v1.1.6`, Python `3.14.4`, ONNX Runtime `1.32.0`, 250 DPI, identical sample PDFs and extracted row counts):
+Measured side-by-side on the same host against the sibling Python [`pdf-to-csv-table-extractor`](https://github.com/vitali84/pdf-to-csv-table-extactor) ([PyPI](https://pypi.org/project/pdf-to-csv-table-extractor/), v1.1.6, Python 3.14.4, ONNX Runtime 1.32.0, 250 DPI, identical extracted row counts). Visual charts are in the [Benchmarks guide](https://vitali84.github.io/pdf-to-csv-table-extractor-rust/benchmarks.html#rust-vs-python).
 
-#### Cold CLI End-to-End (Wall Time & Peak RSS, `--text-source auto`, CPU)
+#### Cold CLI end-to-end (`--text-source auto`, CPU)
 
-| Sample | Rust CLI Wall | Python CLI Wall | Wall Speedup | Rust Peak RSS | Python Peak RSS | RSS Savings |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `multiple_tables.pdf` (1p, digital) | **0.02 s** | 0.18 s | **9.0× faster** | **58.8 MiB** | 129.6 MiB | **−55%** |
-| `warn_report.pdf` (16p, 643 rows) | **0.21 s** | 0.50 s | **2.38× faster** | **202.7 MiB** | 370.6 MiB | **−45%** |
-| `foo_scanned.pdf` (1p, tilted scan) | **1.08 s** | 1.29 s | **1.19× faster** | **345.0 MiB** | 466.1 MiB | **−26%** |
+| Sample | Rust wall | Python wall | Speedup | Rust RSS | Python RSS | RSS delta |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `multiple_tables.pdf` (1p digital) | **0.02&nbsp;s** | 0.18&nbsp;s | **9.0×** | **58.8&nbsp;MiB** | 129.6&nbsp;MiB | **−55%** |
+| `warn_report.pdf` (16p, 643 rows) | **0.21&nbsp;s** | 0.50&nbsp;s | **2.38×** | **202.7&nbsp;MiB** | 370.6&nbsp;MiB | **−45%** |
+| `foo_scanned.pdf` (1p scan) | **1.08&nbsp;s** | 1.29&nbsp;s | **1.19×** | **345.0&nbsp;MiB** | 466.1&nbsp;MiB | **−26%** |
 
-#### Warm In-Process `extract_tables` (CPU, `workers = 0` auto)
+#### Warm in-process `extract_tables` (`workers = 0` auto)
 
-| Sample | Mode | Rust Median | Python Median | Rust vs. Python |
-| :--- | :---: | :---: | :---: | :---: |
-| `multiple_tables.pdf` (1p, 10 rows) | `auto` | 27.6 ms | 26.5 ms | 0.96× (parity) |
-| `foo.pdf` (1p, 5 rows) | `auto` | **30.7 ms** | 33.8 ms | **1.10× faster** |
-| `twotables_1.pdf` (1p, 5 rows) | `auto` | **35.5 ms** | 41.7 ms | **1.17× faster** |
-| `background_checks.pdf` (1p, 56 rows) | `auto` | **45.5 ms** | 62.5 ms | **1.37× faster** |
-| `warn_report.pdf` (16p, 643 rows) | `auto` | **161.7 ms** (98.9 p/s) | 292.6 ms (54.7 p/s) | **1.81× faster** |
-| `foo_scanned.pdf` (1p, 5 rows) | `auto` | 682.5 ms | **562.9 ms** | 0.82× |
-| `background_checks.pdf` (1p, 56 rows) | `ocr` | **3.16 s** | 3.29 s | **1.04× faster** |
-| `warn_report.pdf` (16p, 643 rows) | `ocr` | **12.39 s** (1.29 p/s) | 14.61 s (1.10 p/s) | **1.18× faster** |
+| Sample | Mode | Rust median | Python median | Relative speed |
+| :--- | :--- | ---: | ---: | ---: |
+| `multiple_tables.pdf` (1p, 10 rows) | `auto` | 27.6&nbsp;ms | 26.5&nbsp;ms | 0.96× (parity) |
+| `foo.pdf` (1p, 5 rows) | `auto` | **30.7&nbsp;ms** | 33.8&nbsp;ms | **1.10× faster** |
+| `twotables_1.pdf` (1p, 5 rows) | `auto` | **35.5&nbsp;ms** | 41.7&nbsp;ms | **1.17× faster** |
+| `background_checks.pdf` (1p, 56 rows) | `auto` | **45.5&nbsp;ms** | 62.5&nbsp;ms | **1.37× faster** |
+| `warn_report.pdf` (16p, 643 rows) | `auto` | **161.7&nbsp;ms** (98.9&nbsp;p/s) | 292.6&nbsp;ms (54.7&nbsp;p/s) | **1.81× faster** |
+| `foo_scanned.pdf` (1p, 5 rows) | `auto` | 682.5&nbsp;ms | **562.9&nbsp;ms** | 0.82× |
+| `background_checks.pdf` (1p, 56 rows) | `ocr` | **3.16&nbsp;s** | 3.29&nbsp;s | **1.04× faster** |
+| `warn_report.pdf` (16p, 643 rows) | `ocr` | **12.39&nbsp;s** (1.29&nbsp;p/s) | 14.61&nbsp;s (1.10&nbsp;p/s) | **1.18× faster** |
 
 | Aspect | Rust ([`pdf-to-csv-table-extractor` on crates.io](https://crates.io/crates/pdf-to-csv-table-extractor)) | Python ([`pdf-to-csv-table-extractor` on PyPI](https://pypi.org/project/pdf-to-csv-table-extractor/)) |
 | :--- | :--- | :--- |
@@ -267,22 +275,28 @@ Measured side-by-side on the exact same `Intel Core Ultra 7 270K Plus` host agai
 | GPU backends | ONNX Runtime EPs: CUDA, MIGraphX, ROCm, CoreML, DirectML | ONNX Runtime CUDA / MIGraphX + optional PyTorch ROCm HIP |
 | Outputs | CSV, ZIP, JSON, Markdown, `BTreeMap` records/columns | CSV, ZIP, JSON, Markdown, Pandas / Polars DataFrames |
 
-### 5. Running Benchmarks Locally (CPU & GPU)
+### Running benchmarks locally (CPU and GPU)
 
-Sample PDFs live in `samples/` in the GitHub repository (excluded from the crates.io package to keep downloads small). Pass `--samples-dir <DIR>` if benchmarking outside a git checkout:
+Sample PDFs live in `samples/` in the GitHub repository (excluded from the crates.io package to keep downloads small). Pass `--samples-dir <DIR>` when benchmarking outside a git checkout:
 
 ```bash
-# CPU auto mode + Markdown summary + JSON report
-cargo bench --bench benchmark -- --device cpu --text-source auto --markdown --json benchmarks/results_cpu_auto.json
+# CPU auto mode
+cargo bench --bench benchmark -- \
+  --device cpu --text-source auto --markdown --json benchmarks/results_cpu_auto.json
 
 # Forced CPU OCR mode
-cargo bench --bench benchmark -- --device cpu --text-source ocr --markdown --json benchmarks/results_cpu_ocr.json
+cargo bench --bench benchmark -- \
+  --device cpu --text-source ocr --markdown --json benchmarks/results_cpu_ocr.json
 
-# NVIDIA CUDA GPU benchmark (after `pdf2csv-tables runtime install --variant cuda && pdf2csv-tables layout install --variant gpu`)
-cargo bench --bench benchmark -- --device cuda --gpu-id 0 --strict-device --text-source ocr --markdown --json benchmarks/results_cuda_ocr.json
+# NVIDIA CUDA GPU benchmark
+cargo bench --bench benchmark -- \
+  --device cuda --gpu-id 0 --strict-device --text-source ocr \
+  --markdown --json benchmarks/results_cuda_ocr.json
 
-# AMD ROCm / MIGraphX GPU benchmark (after `pdf2csv-tables runtime install --variant migraphx && pdf2csv-tables layout install --variant gpu`)
-cargo bench --bench benchmark -- --device rocm --gpu-id 0 --strict-device --text-source ocr --markdown --json benchmarks/results_rocm_ocr.json
+# AMD ROCm / MIGraphX GPU benchmark
+cargo bench --bench benchmark -- \
+  --device rocm --gpu-id 0 --strict-device --text-source ocr \
+  --markdown --json benchmarks/results_rocm_ocr.json
 ```
 
 > **Note on GPU benchmarks:** GPU speedup depends on host CUDA 12 + cuDNN (NVIDIA) or ROCm + MIGraphX (`libmigraphx_c.so`) / custom `ROCMExecutionProvider` (`ORT_DYLIB_PATH`) libraries being installed on the host. Use `--strict-device` when benchmarking GPUs to verify the GPU execution provider is active rather than falling back to CPU.

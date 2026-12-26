@@ -1,0 +1,683 @@
+/* Custom theme for pdf-to-csv-table-extractor (Rust) mdBook guide.
+ * Direction: Exact, utilitarian, quiet — archival ledger paper & warm graphite
+ * with a single rust-oxide drafting accent, 4px spacing rhythm, and tabular figures.
+ */
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap');
+
+:root {
+    --sidebar-target-width: 264px;
+    --content-max-width: 880px;
+    --menu-bar-height: 52px;
+    --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --ease-ui: cubic-bezier(0.22, 1, 0.36, 1);
+    --t-fast: 150ms;
+}
+
+/* --------------------------------------------------------------------------
+ * Color tokens: Archival ledger paper (light / rust) & warm graphite (dark)
+ * -------------------------------------------------------------------------- */
+.light,
+.rust {
+    --bg: #f7f4ee;
+    --fg: #1f1b16;
+    --fg-secondary: #575046;
+    --fg-muted: #766d62;
+    --surface: #fdfbf7;
+    --surface-raised: #efeae0;
+    --row-hover: rgba(31, 27, 22, 0.03);
+    --hairline: rgba(31, 27, 22, 0.10);
+    --hairline-strong: rgba(31, 27, 22, 0.18);
+    --accent: #b34a1c;
+    --accent-soft: rgba(179, 74, 28, 0.09);
+    --bar-neutral: #cbc3b6;
+
+    --sidebar-bg: #f1ede4;
+    --sidebar-fg: #443e35;
+    --sidebar-non-existant: #8d8478;
+    --sidebar-active: #b34a1c;
+    --sidebar-spacer: rgba(31, 27, 22, 0.09);
+    --scrollbar: rgba(31, 27, 22, 0.22);
+
+    --icons: #766d62;
+    --icons-hover: #1f1b16;
+    --links: #b34a1c;
+    --inline-code-color: #2c261f;
+    --inline-code-bg: #ebe5d9;
+    --theme-popup-bg: #fdfbf7;
+    --theme-popup-border: rgba(31, 27, 22, 0.14);
+    --theme-hover: #efeae0;
+
+    --quote-bg: #f1ede4;
+    --quote-border: #b34a1c;
+    --table-border-color: rgba(31, 27, 22, 0.10);
+    --table-header-bg: #f1ede4;
+    --table-alternate-bg: transparent;
+
+    --searchbar-border-color: rgba(31, 27, 22, 0.14);
+    --searchbar-bg: #fdfbf7;
+    --searchbar-fg: #1f1b16;
+    --searchbar-shadow-color: rgba(31, 27, 22, 0.08);
+    --searchresults-header-fg: #575046;
+    --searchresults-border-color: rgba(31, 27, 22, 0.10);
+    --searchresults-li-bg: #efeae0;
+    --search-mark-bg: rgba(179, 74, 28, 0.18);
+}
+
+.coal,
+.navy,
+.ayu {
+    --bg: #161513;
+    --fg: #efe9de;
+    --fg-secondary: #b4ada2;
+    --fg-muted: #8c857b;
+    --surface: #1c1a18;
+    --surface-raised: #25221f;
+    --row-hover: rgba(239, 233, 222, 0.03);
+    --hairline: rgba(239, 233, 222, 0.09);
+    --hairline-strong: rgba(239, 233, 222, 0.16);
+    --accent: #d97343;
+    --accent-soft: rgba(217, 115, 67, 0.12);
+    --bar-neutral: #4b4640;
+
+    --sidebar-bg: #12110f;
+    --sidebar-fg: #b4ada2;
+    --sidebar-non-existant: #6b655c;
+    --sidebar-active: #e8895c;
+    --sidebar-spacer: rgba(239, 233, 222, 0.08);
+    --scrollbar: rgba(239, 233, 222, 0.22);
+
+    --icons: #8c857b;
+    --icons-hover: #efe9de;
+    --links: #e28254;
+    --inline-code-color: #e4ddd1;
+    --inline-code-bg: #23201d;
+    --theme-popup-bg: #1c1a18;
+    --theme-popup-border: rgba(239, 233, 222, 0.12);
+    --theme-hover: #25221f;
+
+    --quote-bg: #1c1a18;
+    --quote-border: #d97343;
+    --table-border-color: rgba(239, 233, 222, 0.09);
+    --table-header-bg: #1c1a18;
+    --table-alternate-bg: transparent;
+
+    --searchbar-border-color: rgba(239, 233, 222, 0.14);
+    --searchbar-bg: #1c1a18;
+    --searchbar-fg: #efe9de;
+    --searchbar-shadow-color: rgba(0, 0, 0, 0.35);
+    --searchresults-header-fg: #b4ada2;
+    --searchresults-border-color: rgba(239, 233, 222, 0.09);
+    --searchresults-li-bg: #25221f;
+    --search-mark-bg: rgba(217, 115, 67, 0.26);
+}
+
+/* --------------------------------------------------------------------------
+ * Typography & baseline rhythm (4px scale, weights 400-600 only)
+ * -------------------------------------------------------------------------- */
+html {
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+    font-family: var(--font-sans);
+    font-size: 1.5rem; /* 15px (mdBook sets root 62.5% = 10px) */
+    line-height: 1.6;
+    color: var(--fg);
+    background-color: var(--bg);
+}
+
+code,
+pre,
+.hljs {
+    font-family: var(--font-mono);
+}
+
+.content main {
+    max-width: var(--content-max-width);
+    margin: 0 auto;
+    padding: 32px 32px 72px;
+}
+
+.content p {
+    color: var(--fg-secondary);
+    line-height: 1.65;
+    margin: 0 0 16px;
+}
+
+.content strong {
+    font-weight: 500;
+    color: var(--fg);
+}
+
+.content li {
+    color: var(--fg-secondary);
+    line-height: 1.6;
+    margin-bottom: 6px;
+}
+
+.content ul,
+.content ol {
+    margin: 0 0 20px;
+    padding-left: 20px;
+}
+
+.content h1,
+.content h2,
+.content h3,
+.content h4 {
+    font-family: var(--font-sans);
+    font-weight: 500;
+    color: var(--fg);
+    letter-spacing: -0.015em;
+}
+
+.content h1 {
+    font-size: 3.2rem;
+    line-height: 1.15;
+    letter-spacing: -0.025em;
+    margin: 0 0 16px;
+}
+
+.content h2 {
+    font-size: 2.1rem;
+    line-height: 1.25;
+    margin: 40px 0 16px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--hairline);
+}
+
+.content h3 {
+    font-size: 1.65rem;
+    line-height: 1.3;
+    letter-spacing: -0.01em;
+    margin: 28px 0 12px;
+}
+
+.content h1 code,
+.content h2 code,
+.content h3 code {
+    font-size: 0.88em;
+    font-weight: 500;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background-color: var(--inline-code-bg);
+    color: var(--fg);
+}
+
+.content a {
+    color: var(--links);
+    text-decoration: none;
+    transition: color var(--t-fast) var(--ease-ui);
+}
+
+.content a:hover {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+}
+
+.content a:focus-visible,
+.sidebar a:focus-visible,
+button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: 4px;
+}
+
+.content hr {
+    border: 0;
+    border-top: 1px solid var(--hairline);
+    margin: 32px 0;
+}
+
+/* --------------------------------------------------------------------------
+ * Top menu bar & sidebar navigation
+ * -------------------------------------------------------------------------- */
+.menu-bar {
+    border-bottom: 1px solid var(--hairline);
+    background-color: var(--bg);
+}
+
+.menu-title {
+    font-family: var(--font-sans);
+    font-weight: 500;
+    font-size: 1.5rem;
+    color: var(--fg-muted);
+    letter-spacing: -0.01em;
+}
+
+.sidebar {
+    background-color: var(--sidebar-bg);
+    border-right: 1px solid var(--hairline);
+    font-size: 1.4rem;
+}
+
+.sidebar .sidebar-scrollbox {
+    padding: 16px 12px 24px;
+}
+
+.chapter li.part-title {
+    font-family: var(--font-sans);
+    font-size: 1.2rem;
+    font-weight: 500;
+    color: var(--fg-muted);
+    letter-spacing: 0.01em;
+    margin: 24px 0 8px 10px;
+}
+
+.chapter li.chapter-item {
+    margin-top: 2px;
+    line-height: 1.4;
+}
+
+.chapter li.chapter-item a {
+    display: flex;
+    align-items: center;
+    min-height: 32px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    border-left: 2px solid transparent;
+    color: var(--sidebar-fg);
+    transition:
+        color var(--t-fast) var(--ease-ui),
+        background-color var(--t-fast) var(--ease-ui),
+        border-color var(--t-fast) var(--ease-ui);
+}
+
+.chapter li.chapter-item a:hover {
+    background-color: var(--surface-raised);
+    color: var(--fg);
+}
+
+.chapter li.chapter-item a.active {
+    background-color: var(--surface-raised);
+    border-left-color: var(--accent);
+    color: var(--fg);
+    font-weight: 500;
+}
+
+.chapter li.chapter-item strong[aria-hidden="true"] {
+    font-family: var(--font-mono);
+    font-size: 1.2rem;
+    font-weight: 400;
+    color: var(--fg-muted);
+    margin-right: 8px;
+}
+
+/* Fix mdBook's erratic inline-code spacing in sidebar TOC entries */
+.sidebar code {
+    font-size: 0.88em;
+    line-height: 1.3;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background-color: var(--surface-raised);
+    color: var(--fg);
+}
+
+.nav-chapters {
+    border-radius: 8px;
+    color: var(--fg-muted);
+    transition:
+        color var(--t-fast) var(--ease-ui),
+        background-color var(--t-fast) var(--ease-ui);
+}
+
+.nav-chapters:hover {
+    background-color: var(--surface-raised);
+    color: var(--fg);
+}
+
+/* --------------------------------------------------------------------------
+ * Inline code & fenced code blocks
+ * -------------------------------------------------------------------------- */
+:not(pre) > .hljs,
+:not(pre) > code {
+    background-color: var(--inline-code-bg);
+    color: var(--inline-code-color);
+    font-size: 0.87em;
+    padding: 2px 5px;
+    border-radius: 5px;
+}
+
+pre {
+    margin: 16px 0 24px;
+    border-radius: 10px;
+    border: 1px solid var(--hairline);
+    background-color: var(--surface);
+    overflow: hidden;
+}
+
+pre > .hljs,
+pre > code {
+    background-color: var(--surface) !important;
+    font-size: 1.32rem;
+    line-height: 1.6;
+    padding: 16px 20px;
+}
+
+.buttons button {
+    border-radius: 6px;
+    border: 1px solid var(--hairline);
+    background-color: var(--surface-raised);
+    color: var(--fg-muted);
+    transition:
+        color var(--t-fast) var(--ease-ui),
+        background-color var(--t-fast) var(--ease-ui),
+        border-color var(--t-fast) var(--ease-ui);
+}
+
+.buttons button:hover {
+    color: var(--fg);
+    border-color: var(--hairline-strong);
+}
+
+/* --------------------------------------------------------------------------
+ * Signature ruled ledger tables (tabular figures, zero clipped columns)
+ * -------------------------------------------------------------------------- */
+.table-wrapper {
+    margin: 16px 0 28px;
+    overflow-x: auto;
+    border-radius: 10px;
+    border: 1px solid var(--hairline);
+    background-color: var(--surface);
+}
+
+table {
+    width: 100%;
+    margin: 0;
+    border-collapse: collapse;
+    font-size: 1.35rem;
+    line-height: 1.45;
+    font-variant-numeric: tabular-nums;
+}
+
+table thead {
+    background-color: var(--table-header-bg);
+}
+
+table thead th,
+table thead td {
+    padding: 10px 12px;
+    font-weight: 500;
+    font-size: 1.25rem;
+    color: var(--fg-secondary);
+    border: 0;
+    border-bottom: 1px solid var(--hairline-strong);
+    white-space: nowrap;
+}
+
+table thead th code {
+    background: transparent;
+    padding: 0;
+    color: var(--fg);
+    font-size: 1.2rem;
+}
+
+table tbody td {
+    padding: 10px 12px;
+    border: 0;
+    border-bottom: 1px solid var(--hairline);
+    color: var(--fg-secondary);
+    vertical-align: top;
+}
+
+table tbody tr:last-child td {
+    border-bottom: 0;
+}
+
+table tbody tr {
+    background-color: transparent !important;
+    transition: background-color var(--t-fast) var(--ease-ui);
+}
+
+table tbody tr:hover {
+    background-color: var(--row-hover) !important;
+}
+
+table td strong {
+    color: var(--fg);
+    font-weight: 500;
+}
+
+/* Keep right-aligned numeric columns on one line */
+table th[style*="text-align: right"],
+table td[style*="text-align: right"] {
+    white-space: nowrap;
+}
+
+/* --------------------------------------------------------------------------
+ * Overview intro meta bar & adaptive pipeline diagram
+ * -------------------------------------------------------------------------- */
+.lead {
+    font-size: 1.7rem;
+    line-height: 1.55;
+    color: var(--fg);
+    max-width: 68ch;
+    margin: 0 0 20px;
+}
+
+.quick-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    padding: 12px 16px;
+    margin: 0 0 28px;
+    border-radius: 8px;
+    border: 1px solid var(--hairline);
+    background-color: var(--surface);
+    font-size: 1.35rem;
+}
+
+.quick-links a {
+    font-weight: 500;
+}
+
+.quick-links .sep {
+    color: var(--hairline-strong);
+    user-select: none;
+}
+
+.diagram-frame {
+    margin: 20px 0 28px;
+    border-radius: 12px;
+    overflow: hidden;
+}
+
+.diagram-frame img {
+    display: block;
+    width: 100%;
+    height: auto;
+}
+
+/* Light/dark SVG swap synced with mdBook theme classes */
+.light .diagram-dark,
+.rust .diagram-dark {
+    display: none;
+}
+
+.coal .diagram-light,
+.navy .diagram-light,
+.ayu .diagram-light {
+    display: none;
+}
+
+/* --------------------------------------------------------------------------
+ * Benchmarks visual moment: Rust vs. Python coded horizontal bar chart
+ * -------------------------------------------------------------------------- */
+.bench-charts {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+    margin: 20px 0 28px;
+}
+
+.bench-card {
+    padding: 20px;
+    border-radius: 12px;
+    border: 1px solid var(--hairline);
+    background-color: var(--surface);
+}
+
+.bench-card-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 16px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--hairline);
+}
+
+.bench-card-title {
+    font-size: 1.45rem;
+    font-weight: 500;
+    color: var(--fg);
+}
+
+.bench-card-sub {
+    font-family: var(--font-mono);
+    font-size: 1.15rem;
+    color: var(--fg-muted);
+}
+
+.bench-legend {
+    display: flex;
+    gap: 16px;
+    margin-bottom: 16px;
+    font-size: 1.2rem;
+    color: var(--fg-muted);
+}
+
+.bench-legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.bench-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    display: inline-block;
+}
+
+.bench-dot.rust {
+    background-color: var(--accent);
+}
+
+.bench-dot.py {
+    background-color: var(--bar-neutral);
+}
+
+.bench-group {
+    margin-bottom: 14px;
+}
+
+.bench-group:last-child {
+    margin-bottom: 0;
+}
+
+.bench-group-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+
+.bench-sample {
+    font-family: var(--font-mono);
+    font-size: 1.2rem;
+    color: var(--fg);
+}
+
+.bench-delta {
+    font-family: var(--font-mono);
+    font-size: 1.15rem;
+    font-weight: 500;
+    color: var(--accent);
+    font-variant-numeric: tabular-nums;
+}
+
+.bench-bar-row {
+    display: grid;
+    grid-template-columns: 44px 1fr 68px;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 4px;
+}
+
+.bench-bar-row:last-child {
+    margin-bottom: 0;
+}
+
+.bench-lang {
+    font-size: 1.15rem;
+    color: var(--fg-muted);
+}
+
+.bench-track {
+    height: 8px;
+    border-radius: 4px;
+    background-color: var(--surface-raised);
+    overflow: hidden;
+}
+
+.bench-fill {
+    height: 100%;
+    border-radius: 4px;
+}
+
+.bench-fill.rust {
+    background-color: var(--accent);
+}
+
+.bench-fill.py {
+    background-color: var(--bar-neutral);
+}
+
+.bench-val {
+    font-family: var(--font-mono);
+    font-size: 1.15rem;
+    color: var(--fg-secondary);
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.bench-val.rust {
+    color: var(--fg);
+    font-weight: 500;
+}
+
+/* Blockquote / callout */
+.content blockquote {
+    margin: 20px 0;
+    padding: 12px 16px;
+    border-radius: 8px;
+    border: 1px solid var(--hairline);
+    border-left: 2px solid var(--accent);
+    background-color: var(--surface);
+}
+
+.content blockquote p {
+    margin: 0;
+    color: var(--fg-secondary);
+}
+
+/* Responsive adjustments */
+@media (max-width: 820px) {
+    .content main {
+        padding: 20px 16px 56px;
+    }
+
+    .bench-charts {
+        grid-template-columns: 1fr;
+    }
+
+    .content h1 {
+        font-size: 2.6rem;
+    }
+}

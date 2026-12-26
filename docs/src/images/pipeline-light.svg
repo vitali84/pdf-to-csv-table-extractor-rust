@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 368" width="840" height="368" role="img" aria-label="pdf-to-csv-table-extractor pipeline: streaming PDFium and image loader, zero-ML digital fast path vs ONNX orientation, visual layout and ROI RapidOCR branch, page-ordered schema merger, and structured CSV exports">
+  <defs>
+    <marker id="arrow-muted-l" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#857c70" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrow-accent-l" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#b34a1c" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      .bg { fill: #f7f4ee; }
+      .surface { fill: #fdfbf7; stroke: #ded8cd; stroke-width: 1; }
+      .surface-accent { fill: #fcf3ec; stroke: #b34a1c; stroke-width: 1.25; }
+      .surface-sub { fill: #f7f4ee; stroke: #e2dcd2; stroke-width: 1; }
+      .rule { stroke: #e5d4c8; stroke-width: 1; }
+      .line-muted { fill: none; stroke: #857c70; stroke-width: 1.25; }
+      .line-accent { fill: none; stroke: #b34a1c; stroke-width: 1.5; }
+      .title { font: 500 13px "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #1f1b16; }
+      .title-accent { font: 500 13px "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #8f3610; }
+      .sub { font: 400 11.5px "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #575046; }
+      .mono { font: 500 10.5px "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace; fill: #766d62; }
+      .mono-accent { font: 500 10.5px "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace; fill: #b34a1c; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="840" height="368" rx="12"/>
+  <rect x="0.5" y="0.5" width="839" height="367" rx="12" fill="none" stroke="#dfd9ce" stroke-width="1"/>
+
+  <!-- Stage 1: Input & Streaming Loader -->
+  <rect class="surface" x="24" y="20" width="792" height="56" rx="8"/>
+  <rect x="24" y="20" width="3" height="56" rx="1.5" fill="#857c70"/>
+  <text class="mono" x="40" y="39">01 · Streaming loader</text>
+  <text class="title" x="196" y="39">PDF, raster images, folders, or raw bytes</text>
+  <text class="sub" x="40" y="60">Dynamic PDFium text &amp; raster · EXIF-aware decoder · tall-image slicing · bounded parallel window (up to 4 CPU workers, 1 GPU)</text>
+
+  <!-- Gate branches -->
+  <path class="line-accent" d="M 212 76 L 212 104" marker-end="url(#arrow-accent-l)"/>
+  <path class="line-muted" d="M 556 76 L 556 104" marker-end="url(#arrow-muted-l)"/>
+  <text class="mono-accent" x="224" y="95">pure-digital bordered</text>
+  <text class="mono" x="568" y="95">scans · images · hybrid · borderless · broken CMap</text>
+
+  <!-- Stage 2A: Zero-ML Fast Path -->
+  <rect class="surface-accent" x="24" y="108" width="320" height="120" rx="8"/>
+  <rect x="24" y="108" width="3" height="120" rx="1.5" fill="#b34a1c"/>
+  <text class="mono-accent" x="40" y="130">02a · Zero-ML digital fast path</text>
+  <text class="title-accent" x="40" y="152">Direct PDFium text layer + pure-Rust grid</text>
+  <text class="sub" x="40" y="174">200 DPI grayscale line morphology with zero ONNX</text>
+  <text class="sub" x="40" y="191">evaluations on clean bordered tables</text>
+  <line class="rule" x1="40" y1="204" x2="328" y2="204"/>
+  <text class="mono-accent" x="40" y="220">0 ms ML overhead · up to 99 pages/s · 20 ms CLI</text>
+
+  <!-- Stage 2B: Layout & OCR Branch -->
+  <rect class="surface" x="364" y="108" width="452" height="120" rx="8"/>
+  <text class="mono" x="380" y="130">02b · Visual layout &amp; ROI OCR</text>
+
+  <rect class="surface-sub" x="380" y="140" width="128" height="74" rx="6"/>
+  <text class="title" x="392" y="160">Orientation</text>
+  <text class="sub" x="392" y="177">pp_lcnet_doc_ori</text>
+  <text class="mono" x="392" y="196">0° 90° 180° 270°</text>
+
+  <path class="line-muted" d="M 508 177 L 522 177" marker-end="url(#arrow-muted-l)"/>
+
+  <rect class="surface-sub" x="524" y="140" width="136" height="74" rx="6"/>
+  <text class="title" x="536" y="160">Visual layout</text>
+  <text class="sub" x="536" y="177">egret-medium ONNX</text>
+  <text class="mono" x="536" y="196">INT8 CPU / FP32 GPU</text>
+
+  <path class="line-muted" d="M 660 177 L 674 177" marker-end="url(#arrow-muted-l)"/>
+
+  <rect class="surface-sub" x="676" y="140" width="124" height="74" rx="6"/>
+  <text class="title" x="688" y="160">ROI grid &amp; OCR</text>
+  <text class="sub" x="688" y="177">RapidOCR + Hebrew</text>
+  <text class="mono" x="688" y="196">51 langs · 4 RTL</text>
+
+  <!-- Merge connectors -->
+  <path class="line-accent" d="M 184 228 L 184 256" marker-end="url(#arrow-accent-l)"/>
+  <path class="line-muted" d="M 590 228 L 590 256" marker-end="url(#arrow-muted-l)"/>
+
+  <!-- Stage 3: Schema & Merge Engine -->
+  <rect class="surface" x="24" y="260" width="420" height="84" rx="8"/>
+  <text class="mono" x="40" y="281">03 · Page-ordered schema merge</text>
+  <text class="title" x="40" y="302">Multi-page grouping &amp; quality verification</text>
+  <text class="sub" x="40" y="322">Stacked headers · caption linking · homoglyph cleanup</text>
+  <text class="sub" x="40" y="336">Bordered row reconciliation · --strict gate (exit 3)</text>
+
+  <path class="line-muted" d="M 444 302 L 468 302" marker-end="url(#arrow-muted-l)"/>
+
+  <!-- Stage 4: Exports -->
+  <rect class="surface" x="472" y="260" width="344" height="84" rx="8"/>
+  <text class="mono" x="488" y="281">04 · Structured exports</text>
+  <text class="title" x="488" y="302">CSV, ZIP, JSON, Markdown &amp; records</text>
+  <text class="sub" x="488" y="322">Custom delimiters · EU number formatting · UTF-8 BOM</text>
+  <text class="sub" x="488" y="336">CWE-1236 formula guard · manifest &amp; debug overlays</text>
+</svg>
