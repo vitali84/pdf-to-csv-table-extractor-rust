@@ -16,9 +16,10 @@
 
 /* --------------------------------------------------------------------------
  * Color tokens: Archival ledger paper (light / rust) & warm graphite (dark)
+ * Scoped to `html.<theme>` so `.rust` never collides with benchmark `.rust` bars.
  * -------------------------------------------------------------------------- */
-.light,
-.rust {
+html.light,
+html.rust {
     --bg: #f7f4ee;
     --fg: #1f1b16;
     --fg-secondary: #575046;
@@ -36,6 +37,7 @@
     --sidebar-fg: #443e35;
     --sidebar-non-existant: #8d8478;
     --sidebar-active: #b34a1c;
+    --sidebar-header-border-color: rgba(31, 27, 22, 0.16);
     --sidebar-spacer: rgba(31, 27, 22, 0.09);
     --scrollbar: rgba(31, 27, 22, 0.22);
 
@@ -64,9 +66,9 @@
     --search-mark-bg: rgba(179, 74, 28, 0.18);
 }
 
-.coal,
-.navy,
-.ayu {
+html.coal,
+html.navy,
+html.ayu {
     --bg: #161513;
     --fg: #efe9de;
     --fg-secondary: #b4ada2;
@@ -84,6 +86,7 @@
     --sidebar-fg: #b4ada2;
     --sidebar-non-existant: #6b655c;
     --sidebar-active: #e8895c;
+    --sidebar-header-border-color: rgba(239, 233, 222, 0.16);
     --sidebar-spacer: rgba(239, 233, 222, 0.08);
     --scrollbar: rgba(239, 233, 222, 0.22);
 
@@ -492,14 +495,14 @@ table td[style*="text-align: right"] {
 }
 
 /* Light/dark SVG swap synced with mdBook theme classes */
-.light .diagram-dark,
-.rust .diagram-dark {
+html.light .diagram-dark,
+html.rust .diagram-dark {
     display: none;
 }
 
-.coal .diagram-light,
-.navy .diagram-light,
-.ayu .diagram-light {
+html.coal .diagram-light,
+html.navy .diagram-light,
+html.ayu .diagram-light {
     display: none;
 }
 

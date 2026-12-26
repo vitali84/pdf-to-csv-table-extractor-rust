@@ -33,10 +33,10 @@
   <text class="sub" x="40" y="60">Dynamic PDFium text &amp; raster · EXIF-aware decoder · tall-image slicing · bounded parallel window (up to 4 CPU workers, 1 GPU)</text>
 
   <!-- Gate branches -->
-  <path class="line-accent" d="M 212 76 L 212 104" marker-end="url(#arrow-accent-l)"/>
-  <path class="line-muted" d="M 556 76 L 556 104" marker-end="url(#arrow-muted-l)"/>
-  <text class="mono-accent" x="224" y="95">pure-digital bordered</text>
-  <text class="mono" x="568" y="95">scans · images · hybrid · borderless · broken CMap</text>
+  <path class="line-accent" d="M 184 76 L 184 104" marker-end="url(#arrow-accent-l)"/>
+  <path class="line-muted" d="M 440 76 L 440 104" marker-end="url(#arrow-muted-l)"/>
+  <text class="mono-accent" x="196" y="95">pure-digital bordered</text>
+  <text class="mono" x="452" y="95">scans · images · hybrid · borderless · broken CMap</text>
 
   <!-- Stage 2A: Zero-ML Fast Path -->
   <rect class="surface-accent" x="24" y="108" width="320" height="120" rx="8"/>
@@ -49,27 +49,27 @@
   <text class="mono-accent" x="40" y="220">0 ms ML overhead · up to 99 pages/s · 20 ms CLI</text>
 
   <!-- Stage 2B: Layout & OCR Branch -->
-  <rect class="surface" x="364" y="108" width="452" height="120" rx="8"/>
-  <text class="mono" x="380" y="130">02b · Visual layout &amp; ROI OCR</text>
+  <rect class="surface" x="360" y="108" width="456" height="120" rx="8"/>
+  <text class="mono" x="374" y="130">02b · Visual layout &amp; ROI OCR</text>
 
-  <rect class="surface-sub" x="380" y="140" width="128" height="74" rx="6"/>
-  <text class="title" x="392" y="160">Orientation</text>
-  <text class="sub" x="392" y="177">pp_lcnet_doc_ori</text>
-  <text class="mono" x="392" y="196">0° 90° 180° 270°</text>
+  <rect class="surface-sub" x="374" y="140" width="126" height="74" rx="6"/>
+  <text class="title" x="384" y="160">Orientation</text>
+  <text class="sub" x="384" y="177">pp_lcnet_doc_ori</text>
+  <text class="mono" x="384" y="196">0° 90° 180° 270°</text>
 
-  <path class="line-muted" d="M 508 177 L 522 177" marker-end="url(#arrow-muted-l)"/>
+  <path class="line-muted" d="M 500 177 L 514 177" marker-end="url(#arrow-muted-l)"/>
 
-  <rect class="surface-sub" x="524" y="140" width="136" height="74" rx="6"/>
-  <text class="title" x="536" y="160">Visual layout</text>
-  <text class="sub" x="536" y="177">egret-medium ONNX</text>
-  <text class="mono" x="536" y="196">INT8 CPU / FP32 GPU</text>
+  <rect class="surface-sub" x="516" y="140" width="136" height="74" rx="6"/>
+  <text class="title" x="526" y="160">Visual layout</text>
+  <text class="sub" x="526" y="177">egret-medium ONNX</text>
+  <text class="mono" x="526" y="196">INT8 CPU / FP32 GPU</text>
 
-  <path class="line-muted" d="M 660 177 L 674 177" marker-end="url(#arrow-muted-l)"/>
+  <path class="line-muted" d="M 652 177 L 666 177" marker-end="url(#arrow-muted-l)"/>
 
-  <rect class="surface-sub" x="676" y="140" width="124" height="74" rx="6"/>
-  <text class="title" x="688" y="160">ROI grid &amp; OCR</text>
-  <text class="sub" x="688" y="177">RapidOCR + Hebrew</text>
-  <text class="mono" x="688" y="196">51 langs · 4 RTL</text>
+  <rect class="surface-sub" x="668" y="140" width="134" height="74" rx="6"/>
+  <text class="title" x="678" y="160">ROI grid &amp; OCR</text>
+  <text class="sub" x="678" y="177">RapidOCR + Hebrew</text>
+  <text class="mono" x="678" y="196">51 langs · 4 RTL</text>
 
   <!-- Merge connectors -->
   <path class="line-accent" d="M 184 228 L 184 256" marker-end="url(#arrow-accent-l)"/>
