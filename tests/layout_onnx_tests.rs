@@ -406,6 +406,17 @@ fn orientation_preprocessing_and_angle_mapping_matches_reference() {
 }
 
 #[test]
+fn orientation_preprocess_extreme_aspect_ratio_caps_intermediate_memory() {
+    // Center-cropping the long axis before resize_rgb keeps extreme-aspect strips fast & bounded.
+    for (w, h) in [(100_000u32, 1u32), (1, 100_000), (50_000, 10), (10, 50_000)] {
+        let img = RgbImage::from_pixel(w, h, Rgb([180, 180, 180]));
+        let chw = preprocess_orientation_rgb(&img).unwrap();
+        assert_eq!(chw.len(), 3 * 224 * 224);
+        assert!(chw.iter().all(|v| v.is_finite()));
+    }
+}
+
+#[test]
 fn layout_preprocessing_sigmoid_clamping_and_nms_iou_065() {
     let img = RgbImage::from_pixel(800, 1000, Rgb([128, 64, 32]));
     let chw = preprocess_layout_rgb(&img).unwrap();

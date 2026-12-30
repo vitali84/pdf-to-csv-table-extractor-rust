@@ -253,18 +253,66 @@ fn parse_nvidia_smi_output(stdout: &str) -> Vec<String> {
         .collect()
 }
 
-fn detect_nvidia_gpus() -> Vec<String> {
-    let Ok(out) = Command::new("nvidia-smi")
-        .args(["--query-gpu=name", "--format=csv,noheader"])
-        .stdin(Stdio::null())
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
+#[cfg(any(target_os = "linux", test))]
+fn detect_nvidia_devfs_gpu_count(dev_dir: &Path) -> usize {
+    if !dev_dir.join("nvidiactl").exists() {
+        return 0;
     }
-    parse_nvidia_smi_output(&String::from_utf8_lossy(&out.stdout))
+    let Ok(entries) = std::fs::read_dir(dev_dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.strip_prefix("nvidia"))
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .count()
+}
+
+fn detect_nvidia_gpus() -> Vec<String> {
+    let run_smi = |program: &std::ffi::OsStr| -> Option<Vec<String>> {
+        let out = Command::new(program)
+            .args(["--query-gpu=name", "--format=csv,noheader"])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let names = parse_nvidia_smi_output(&String::from_utf8_lossy(&out.stdout));
+        (!names.is_empty()).then_some(names)
+    };
+
+    if let Some(names) = run_smi(std::ffi::OsStr::new("nvidia-smi")) {
+        return names;
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Some(prog_files) = std::env::var_os("ProgramFiles") {
+        let nvsmi = std::path::PathBuf::from(prog_files)
+            .join("NVIDIA Corporation")
+            .join("NVSMI")
+            .join("nvidia-smi.exe");
+        if nvsmi.is_file()
+            && let Some(names) = run_smi(nvsmi.as_os_str())
+        {
+            return names;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let dev_count = detect_nvidia_devfs_gpu_count(Path::new("/dev"));
+        if dev_count > 0 {
+            return vec!["NVIDIA CUDA GPU".to_owned(); dev_count];
+        }
+    }
+
+    Vec::new()
 }
 
 fn parse_rocminfo_gpu_names(stdout: &str) -> Vec<String> {
@@ -366,12 +414,95 @@ fn detect_amd_rocm_gpus() -> (bool, Vec<String>) {
     (false, Vec::new())
 }
 
+/// Parse `CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, or `ROCR_VISIBLE_DEVICES`.
+///
+/// Returns `None` if unset, `Some(0)` when GPUs are explicitly masked (`""`, `"-1"`, `"none"`,
+/// `"NoDevFiles"`), or `Some(count)` of visible device tokens otherwise.
+pub(crate) fn parse_visible_devices_limit(raw: Option<&str>) -> Option<usize> {
+    let raw = raw?;
+    let stripped = raw.trim();
+    if stripped.is_empty() {
+        return Some(0);
+    }
+    let mut count = 0usize;
+    for part in stripped.split(',') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if tok.eq_ignore_ascii_case("none") || tok.eq_ignore_ascii_case("nodevfiles") {
+            break;
+        }
+        if let Ok(idx) = tok.parse::<i64>()
+            && idx < 0
+        {
+            break;
+        }
+        count += 1;
+    }
+    Some(count)
+}
+
+fn rocm_visible_devices_limit_from(hip: Option<&str>, rocr: Option<&str>) -> Option<usize> {
+    let hip_limit = parse_visible_devices_limit(hip);
+    let rocr_limit = parse_visible_devices_limit(rocr);
+    if hip_limit == Some(0) || rocr_limit == Some(0) {
+        return Some(0);
+    }
+    match (hip_limit, rocr_limit) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
+fn current_visible_device_limits() -> (Option<usize>, Option<usize>) {
+    let cuda_raw = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+    let hip_raw = std::env::var("HIP_VISIBLE_DEVICES").ok();
+    let rocr_raw = std::env::var("ROCR_VISIBLE_DEVICES").ok();
+    (
+        parse_visible_devices_limit(cuda_raw.as_deref()),
+        rocm_visible_devices_limit_from(hip_raw.as_deref(), rocr_raw.as_deref()),
+    )
+}
+
 fn probe_hardware_with_host(
     lang_dir: Option<&Path>,
     nvidia_gpus: Vec<String>,
     amd_rocm_hw: bool,
     amd_gpus: Vec<String>,
 ) -> HardwareReport {
+    let (cuda_env_limit, rocm_env_limit) = current_visible_device_limits();
+    probe_hardware_with_host_and_limits(
+        lang_dir,
+        nvidia_gpus,
+        amd_rocm_hw,
+        amd_gpus,
+        cuda_env_limit,
+        rocm_env_limit,
+    )
+}
+
+fn probe_hardware_with_host_and_limits(
+    lang_dir: Option<&Path>,
+    mut nvidia_gpus: Vec<String>,
+    mut amd_rocm_hw: bool,
+    mut amd_gpus: Vec<String>,
+    cuda_env_limit: Option<usize>,
+    rocm_env_limit: Option<usize>,
+) -> HardwareReport {
+    if let Some(limit) = cuda_env_limit {
+        nvidia_gpus.truncate(limit);
+    }
+    if let Some(limit) = rocm_env_limit {
+        if limit == 0 {
+            amd_rocm_hw = false;
+            amd_gpus.clear();
+        } else {
+            amd_gpus.truncate(limit);
+        }
+    }
+
     let os = std::env::consts::OS.to_owned();
     let arch = std::env::consts::ARCH.to_owned();
     let platform = format!("{os} ({arch})");
@@ -380,12 +511,11 @@ fn probe_hardware_with_host(
     let (ort_installed, ort_version, ort_providers) = probe_ort_providers_if_ready(lang_dir);
 
     let has_feature = |feat: &str| compiled_features.iter().any(|f| f == feat);
-    let has_ort_cuda = ort_providers.iter().any(|p| p == CUDA_EP) && has_feature("cuda");
-    let has_ort_rocm = (ort_providers.iter().any(|p| p == MIGRAPHX_EP) && has_feature("migraphx"))
-        || (ort_providers.iter().any(|p| p == ROCM_EP) && has_feature("rocm"));
-
-    let cuda_available = !nvidia_gpus.is_empty() || has_ort_cuda;
-    let rocm_available = amd_rocm_hw || has_ort_rocm;
+    // Gate CUDA/ROCm availability on live host GPU detection rather than ORT EP metadata alone:
+    // a CPU-only container with a CUDA/MIGraphX-enabled `libonnxruntime` still advertises GPU EPs
+    // even when 0 hardware GPUs are attached.
+    let cuda_available = !nvidia_gpus.is_empty() && cuda_env_limit != Some(0);
+    let rocm_available = amd_rocm_hw && rocm_env_limit != Some(0);
 
     let mut gpu_names = nvidia_gpus;
     gpu_names.extend(amd_gpus);
@@ -432,22 +562,50 @@ fn probe_hardware_with_host(
 /// Probe host CPUs, GPUs (`nvidia-smi`, `/dev/kfd`/`rocminfo`), compiled EP features, and
 /// already-cached/loaded ONNX Runtime providers. Never triggers network downloads.
 pub fn probe_hardware(lang_dir: Option<&Path>) -> HardwareReport {
-    let nvidia_gpus = detect_nvidia_gpus();
-    let (amd_rocm_hw, amd_gpus) = detect_amd_rocm_gpus();
+    let (cuda_env_limit, rocm_env_limit) = current_visible_device_limits();
+    let nvidia_gpus = if cuda_env_limit == Some(0) {
+        Vec::new()
+    } else {
+        detect_nvidia_gpus()
+    };
+    let (amd_rocm_hw, amd_gpus) = if rocm_env_limit == Some(0) {
+        (false, Vec::new())
+    } else {
+        detect_amd_rocm_gpus()
+    };
     probe_hardware_with_host(lang_dir, nvidia_gpus, amd_rocm_hw, amd_gpus)
 }
 
 fn validate_gpu_id(
     report: &HardwareReport,
+    target_device: DeviceMode,
     gpu_id: u32,
     strict: bool,
+    cuda_env_limit: Option<usize>,
+    rocm_env_limit: Option<usize>,
     warnings: &mut Vec<String>,
 ) -> Result<u32> {
-    if !report.gpu_names.is_empty() && (gpu_id as usize) >= report.gpu_names.len() {
+    let mut detected_count = (!report.gpu_names.is_empty()).then_some(report.gpu_names.len());
+    let env_limit = match target_device {
+        DeviceMode::Cuda => cuda_env_limit,
+        DeviceMode::Rocm => rocm_env_limit,
+        _ => None,
+    };
+    if let Some(limit) = env_limit
+        && limit > 0
+    {
+        detected_count = Some(detected_count.map_or(limit, |c| c.min(limit)));
+    }
+    if let Some(count) = detected_count
+        && (gpu_id as usize) >= count
+    {
+        let names_suffix = if report.gpu_names.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", report.gpu_names.join(", "))
+        };
         let msg = format!(
-            "requested gpu_id={gpu_id} is out of range; detected {} GPU(s): {}",
-            report.gpu_names.len(),
-            report.gpu_names.join(", ")
+            "requested gpu_id={gpu_id} is out of range; detected {count} GPU(s){names_suffix}"
         );
         if strict {
             return Err(PdfToCsvError::InvalidConfig(msg));
@@ -489,6 +647,7 @@ fn unavailable_ep_fallback(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_single_ep(
     requested: DeviceMode,
     ep_name: &str,
@@ -497,15 +656,32 @@ fn resolve_single_ep(
     gpu_id: u32,
     strict: bool,
     report: &HardwareReport,
+    cuda_env_limit: Option<usize>,
+    rocm_env_limit: Option<usize>,
 ) -> Result<ResolvedAccelerator> {
     let has_provider = report.onnxruntime_providers.iter().any(|p| p == ep_name);
     let has_feature = report
         .compiled_ep_features
         .iter()
         .any(|f| f == feature_name);
-    if has_provider && has_feature {
+    let masked_by_env = (requested == DeviceMode::Cuda && cuda_env_limit == Some(0))
+        || (requested == DeviceMode::Rocm && rocm_env_limit == Some(0));
+    let hw_available = match requested {
+        DeviceMode::Cuda => report.cuda_available,
+        DeviceMode::Rocm => report.rocm_available,
+        _ => true,
+    };
+    if hw_available && has_provider && has_feature && !masked_by_env {
         let mut warnings = Vec::new();
-        let eff_gpu = validate_gpu_id(report, gpu_id, strict, &mut warnings)?;
+        let eff_gpu = validate_gpu_id(
+            report,
+            requested,
+            gpu_id,
+            strict,
+            cuda_env_limit,
+            rocm_env_limit,
+            &mut warnings,
+        )?;
         return Ok(ResolvedAccelerator {
             requested,
             resolved_device: requested,
@@ -515,9 +691,24 @@ fn resolve_single_ep(
             warnings,
         });
     }
-    let msg = if has_provider && !has_feature {
+    let device_label = match requested {
+        DeviceMode::Cuda => "NVIDIA CUDA",
+        DeviceMode::Rocm => "AMD ROCm",
+        DeviceMode::CoreMl => "Apple CoreML",
+        DeviceMode::DirectMl => "Windows DirectML",
+        DeviceMode::Auto | DeviceMode::Cpu => "GPU",
+    };
+    let msg = if masked_by_env {
+        format!(
+            "{device_label} was requested, but all GPUs are masked by visible-devices environment variables."
+        )
+    } else if has_provider && !has_feature {
         format!(
             "{ep_name} is present in ONNX Runtime, but this binary was compiled without `--features {feature_name}`."
+        )
+    } else if !hw_available && has_provider && has_feature {
+        format!(
+            "{device_label} was requested, but no live {device_label} GPU hardware was detected on this host."
         )
     } else if !has_feature {
         format!(
@@ -536,6 +727,25 @@ pub fn resolve_accelerator_with_report(
     strict: bool,
     report: &HardwareReport,
 ) -> Result<ResolvedAccelerator> {
+    let (cuda_env_limit, rocm_env_limit) = current_visible_device_limits();
+    resolve_accelerator_with_report_and_limits(
+        device,
+        gpu_id,
+        strict,
+        report,
+        cuda_env_limit,
+        rocm_env_limit,
+    )
+}
+
+fn resolve_accelerator_with_report_and_limits(
+    device: DeviceMode,
+    gpu_id: u32,
+    strict: bool,
+    report: &HardwareReport,
+    cuda_env_limit: Option<usize>,
+    rocm_env_limit: Option<usize>,
+) -> Result<ResolvedAccelerator> {
     if device == DeviceMode::Cpu {
         return Ok(cpu_accelerator(DeviceMode::Cpu, gpu_id, Vec::new()));
     }
@@ -543,16 +753,33 @@ pub fn resolve_accelerator_with_report(
     let has_provider = |ep: &str| report.onnxruntime_providers.iter().any(|p| p == ep);
     let has_feature = |feat: &str| report.compiled_ep_features.iter().any(|f| f == feat);
 
-    let cuda_ready = has_provider(CUDA_EP) && has_feature("cuda");
-    let migraphx_ready = has_provider(MIGRAPHX_EP) && has_feature("migraphx");
-    let rocm_legacy_ready = has_provider(ROCM_EP) && has_feature("rocm");
+    let cuda_ready = report.cuda_available
+        && has_provider(CUDA_EP)
+        && has_feature("cuda")
+        && cuda_env_limit != Some(0);
+    let migraphx_ready = report.rocm_available
+        && has_provider(MIGRAPHX_EP)
+        && has_feature("migraphx")
+        && rocm_env_limit != Some(0);
+    let rocm_legacy_ready = report.rocm_available
+        && has_provider(ROCM_EP)
+        && has_feature("rocm")
+        && rocm_env_limit != Some(0);
 
     let mut warnings = Vec::new();
     match device {
         DeviceMode::Cpu => unreachable!(),
         DeviceMode::Auto => {
             if cuda_ready {
-                let eff_gpu = validate_gpu_id(report, gpu_id, strict, &mut warnings)?;
+                let eff_gpu = validate_gpu_id(
+                    report,
+                    DeviceMode::Cuda,
+                    gpu_id,
+                    strict,
+                    cuda_env_limit,
+                    rocm_env_limit,
+                    &mut warnings,
+                )?;
                 return Ok(ResolvedAccelerator {
                     requested: DeviceMode::Auto,
                     resolved_device: DeviceMode::Cuda,
@@ -563,7 +790,15 @@ pub fn resolve_accelerator_with_report(
                 });
             }
             if migraphx_ready || rocm_legacy_ready {
-                let eff_gpu = validate_gpu_id(report, gpu_id, strict, &mut warnings)?;
+                let eff_gpu = validate_gpu_id(
+                    report,
+                    DeviceMode::Rocm,
+                    gpu_id,
+                    strict,
+                    cuda_env_limit,
+                    rocm_env_limit,
+                    &mut warnings,
+                )?;
                 let primary = if migraphx_ready { MIGRAPHX_EP } else { ROCM_EP };
                 return Ok(ResolvedAccelerator {
                     requested: DeviceMode::Auto,
@@ -587,10 +822,20 @@ pub fn resolve_accelerator_with_report(
             gpu_id,
             strict,
             report,
+            cuda_env_limit,
+            rocm_env_limit,
         ),
         DeviceMode::Rocm => {
             if migraphx_ready || rocm_legacy_ready {
-                let eff_gpu = validate_gpu_id(report, gpu_id, strict, &mut warnings)?;
+                let eff_gpu = validate_gpu_id(
+                    report,
+                    DeviceMode::Rocm,
+                    gpu_id,
+                    strict,
+                    cuda_env_limit,
+                    rocm_env_limit,
+                    &mut warnings,
+                )?;
                 let primary = if migraphx_ready { MIGRAPHX_EP } else { ROCM_EP };
                 return Ok(ResolvedAccelerator {
                     requested: DeviceMode::Rocm,
@@ -601,10 +846,18 @@ pub fn resolve_accelerator_with_report(
                     warnings,
                 });
             }
-            let msg = if has_provider(MIGRAPHX_EP) && !has_feature("migraphx") {
+            let msg = if rocm_env_limit == Some(0) {
+                "AMD ROCm was requested, but all ROCm GPUs are masked by HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES.".to_owned()
+            } else if has_provider(MIGRAPHX_EP) && !has_feature("migraphx") {
                 "AMD MIGraphX provider is present in ONNX Runtime, but this binary was compiled without `--features migraphx`.".to_owned()
             } else if has_provider(ROCM_EP) && !has_feature("rocm") {
                 "AMD ROCm provider is present in ONNX Runtime, but this binary was compiled without `--features rocm`.".to_owned()
+            } else if !report.rocm_available
+                && ((has_provider(MIGRAPHX_EP) && has_feature("migraphx"))
+                    || (has_provider(ROCM_EP) && has_feature("rocm")))
+            {
+                "AMD ROCm was requested, but no live AMD ROCm GPU hardware was detected on this host."
+                    .to_owned()
             } else {
                 format!(
                     "AMD ROCm was requested, but neither ONNX Runtime MIGraphXExecutionProvider nor ROCMExecutionProvider is available.\n{}",
@@ -624,6 +877,8 @@ pub fn resolve_accelerator_with_report(
             gpu_id,
             strict,
             report,
+            cuda_env_limit,
+            rocm_env_limit,
         ),
         DeviceMode::DirectMl => resolve_single_ep(
             DeviceMode::DirectMl,
@@ -636,6 +891,8 @@ pub fn resolve_accelerator_with_report(
             gpu_id,
             strict,
             report,
+            cuda_env_limit,
+            rocm_env_limit,
         ),
     }
 }
@@ -663,8 +920,17 @@ pub fn resolve_accelerator_with_offline(
         return Ok(cpu_accelerator(DeviceMode::Cpu, gpu_id, Vec::new()));
     }
 
-    let nvidia_gpus = detect_nvidia_gpus();
-    let (amd_rocm_hw, amd_gpus) = detect_amd_rocm_gpus();
+    let (cuda_env_limit, rocm_env_limit) = current_visible_device_limits();
+    let nvidia_gpus = if cuda_env_limit == Some(0) {
+        Vec::new()
+    } else {
+        detect_nvidia_gpus()
+    };
+    let (amd_rocm_hw, amd_gpus) = if rocm_env_limit == Some(0) {
+        (false, Vec::new())
+    } else {
+        detect_amd_rocm_gpus()
+    };
     let effective_offline = offline.unwrap_or_else(is_offline_mode);
     let has_ort_override = env_override_path("ORT_DYLIB_PATH").is_some();
     let ort_initialized = is_ort_env_initialized();
@@ -827,5 +1093,319 @@ Agent 3
         )
         .unwrap();
         assert_eq!(detect_kfd_sysfs_gpu_count(kfd_tmp.path()), 1);
+    }
+
+    #[test]
+    fn visible_devices_masking_and_gpu_id_bounds() {
+        assert_eq!(parse_visible_devices_limit(None), None);
+        for masked in ["", "   ", "-1", "NoDevFiles", "none", "NONE"] {
+            assert_eq!(
+                parse_visible_devices_limit(Some(masked)),
+                Some(0),
+                "raw={masked:?}"
+            );
+        }
+        assert_eq!(parse_visible_devices_limit(Some("0")), Some(1));
+        assert_eq!(
+            parse_visible_devices_limit(Some("GPU-uuid1,GPU-uuid2")),
+            Some(2)
+        );
+        assert_eq!(parse_visible_devices_limit(Some("0,1,-1,2")), Some(2));
+        assert_eq!(parse_visible_devices_limit(Some("0,none,1")), Some(1));
+
+        assert_eq!(rocm_visible_devices_limit_from(None, None), None);
+        assert_eq!(rocm_visible_devices_limit_from(Some(""), None), Some(0));
+        assert_eq!(rocm_visible_devices_limit_from(None, Some("")), Some(0));
+        assert_eq!(
+            rocm_visible_devices_limit_from(Some("0,1"), Some("0")),
+            Some(1)
+        );
+        assert_eq!(
+            rocm_visible_devices_limit_from(Some("0,1"), Some("-1")),
+            Some(0)
+        );
+
+        let empty_dir = tempfile::tempdir().unwrap();
+        // CUDA masked -> probe_hardware reports CPU & 0 GPUs even if host has 2 GPUs.
+        let rep_cuda_masked = probe_hardware_with_host_and_limits(
+            Some(empty_dir.path()),
+            vec!["NVIDIA GPU 0".to_owned(), "NVIDIA GPU 1".to_owned()],
+            false,
+            Vec::new(),
+            Some(0),
+            None,
+        );
+        assert!(!rep_cuda_masked.cuda_available);
+        assert_eq!(rep_cuda_masked.gpu_vendor, "none");
+        assert_eq!(rep_cuda_masked.recommended_device, DeviceMode::Cpu);
+        assert!(rep_cuda_masked.gpu_names.is_empty());
+
+        // ROCm masked -> probe_hardware reports CPU & 0 GPUs even if host has AMD GPU.
+        let rep_rocm_masked = probe_hardware_with_host_and_limits(
+            Some(empty_dir.path()),
+            Vec::new(),
+            true,
+            vec!["AMD RX 7900".to_owned()],
+            None,
+            Some(0),
+        );
+        assert!(!rep_rocm_masked.rocm_available);
+        assert_eq!(rep_rocm_masked.gpu_vendor, "none");
+        assert_eq!(rep_rocm_masked.recommended_device, DeviceMode::Cpu);
+        assert!(rep_rocm_masked.gpu_names.is_empty());
+
+        // Resolver masking & narrowed gpu_id bounds.
+        let two_cuda_rep = HardwareReport {
+            platform: "linux (x86_64)".to_owned(),
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            available_cpus: 8,
+            onnxruntime_installed: true,
+            onnxruntime_version: Some("1.31.1".to_owned()),
+            onnxruntime_providers: vec![CUDA_EP.to_owned(), CPU_EP.to_owned()],
+            compiled_ep_features: vec!["cuda".to_owned()],
+            gpu_vendor: "nvidia".to_owned(),
+            gpu_names: vec!["NVIDIA GPU 0".to_owned(), "NVIDIA GPU 1".to_owned()],
+            cuda_available: true,
+            rocm_available: false,
+            recommended_device: DeviceMode::Cuda,
+        };
+        let masked_auto = resolve_accelerator_with_report_and_limits(
+            DeviceMode::Auto,
+            0,
+            false,
+            &two_cuda_rep,
+            Some(0),
+            None,
+        )
+        .unwrap();
+        assert_eq!(masked_auto.resolved_device, DeviceMode::Cpu);
+        let masked_strict = resolve_accelerator_with_report_and_limits(
+            DeviceMode::Cuda,
+            0,
+            true,
+            &two_cuda_rep,
+            Some(0),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(masked_strict, PdfToCsvError::Runtime(_)));
+
+        // Narrowed visible count=1 on 2-GPU host: gpu_id=0 ok, gpu_id=1 rejected strictly / falls back else.
+        let narrow_ok = resolve_accelerator_with_report_and_limits(
+            DeviceMode::Cuda,
+            0,
+            true,
+            &two_cuda_rep,
+            Some(1),
+            None,
+        )
+        .unwrap();
+        assert_eq!(narrow_ok.resolved_device, DeviceMode::Cuda);
+        assert_eq!(narrow_ok.gpu_id, 0);
+
+        let narrow_err = resolve_accelerator_with_report_and_limits(
+            DeviceMode::Cuda,
+            1,
+            true,
+            &two_cuda_rep,
+            Some(1),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(narrow_err, PdfToCsvError::InvalidConfig(_)));
+        assert!(narrow_err.to_string().contains("detected 1 GPU"));
+
+        let narrow_fb = resolve_accelerator_with_report_and_limits(
+            DeviceMode::Cuda,
+            1,
+            false,
+            &two_cuda_rep,
+            Some(1),
+            None,
+        )
+        .unwrap();
+        assert_eq!(narrow_fb.resolved_device, DeviceMode::Cuda);
+        assert_eq!(narrow_fb.gpu_id, 0);
+        assert!(
+            narrow_fb
+                .warnings
+                .iter()
+                .any(|w| w.contains("out of range"))
+        );
+
+        // ROCm masking & narrowed bounds.
+        let two_rocm_rep = HardwareReport {
+            platform: "linux (x86_64)".to_owned(),
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            available_cpus: 8,
+            onnxruntime_installed: true,
+            onnxruntime_version: Some("1.31.1".to_owned()),
+            onnxruntime_providers: vec![MIGRAPHX_EP.to_owned(), CPU_EP.to_owned()],
+            compiled_ep_features: vec!["migraphx".to_owned()],
+            gpu_vendor: "amd".to_owned(),
+            gpu_names: vec!["AMD GPU 0".to_owned(), "AMD GPU 1".to_owned()],
+            cuda_available: false,
+            rocm_available: true,
+            recommended_device: DeviceMode::Rocm,
+        };
+        let rocm_masked = resolve_accelerator_with_report_and_limits(
+            DeviceMode::Auto,
+            0,
+            false,
+            &two_rocm_rep,
+            None,
+            Some(0),
+        )
+        .unwrap();
+        assert_eq!(rocm_masked.resolved_device, DeviceMode::Cpu);
+        let rocm_err = resolve_accelerator_with_report_and_limits(
+            DeviceMode::Rocm,
+            1,
+            true,
+            &two_rocm_rep,
+            None,
+            Some(1),
+        )
+        .unwrap_err();
+        assert!(matches!(rocm_err, PdfToCsvError::InvalidConfig(_)));
+        assert!(rocm_err.to_string().contains("detected 1 GPU"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cgroup_leaf_permission_error_falls_back_to_root() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cg_root = tmp.path().join("cgroup");
+        let restricted = cg_root.join("restricted");
+        let pod = restricted.join("pod");
+        std::fs::create_dir_all(&pod).unwrap();
+        std::fs::write(cg_root.join("cpu.max"), "200000 100000\n").unwrap();
+        std::fs::write(pod.join("cpu.max"), "100000 100000\n").unwrap();
+        let proc_cg = tmp.path().join("proc_cgroup");
+        std::fs::write(&proc_cg, "0::/restricted/pod\n").unwrap();
+
+        struct RestoreDirMode(std::path::PathBuf);
+        impl Drop for RestoreDirMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = RestoreDirMode(restricted.clone());
+        std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let limit = read_cgroup_cpu_limit_from(&cg_root, &tmp.path().join("cg1"), &proc_cg);
+        drop(_restore);
+
+        // Non-root receives PermissionDenied on leaf canonicalize and falls back cleanly to root=2.
+        assert!(limit == Some(2) || limit == Some(1));
+    }
+
+    #[test]
+    fn cpu_only_host_with_gpu_ort_ep_stays_on_cpu_and_devfs_probe_counts_nvidia_nodes() {
+        // Simulated CPU-only container with CUDA & MIGraphX EPs compiled/present in ORT but 0 live GPUs.
+        let cpu_host_with_gpu_ort = HardwareReport {
+            platform: "linux (x86_64)".to_owned(),
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            available_cpus: 8,
+            onnxruntime_installed: true,
+            onnxruntime_version: Some("1.31.1".to_owned()),
+            onnxruntime_providers: vec![
+                CUDA_EP.to_owned(),
+                MIGRAPHX_EP.to_owned(),
+                CPU_EP.to_owned(),
+            ],
+            compiled_ep_features: vec!["cuda".to_owned(), "migraphx".to_owned()],
+            gpu_vendor: "none".to_owned(),
+            gpu_names: Vec::new(),
+            cuda_available: false,
+            rocm_available: false,
+            recommended_device: DeviceMode::Cpu,
+        };
+
+        let auto_acc = resolve_accelerator_with_report_and_limits(
+            DeviceMode::Auto,
+            0,
+            false,
+            &cpu_host_with_gpu_ort,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(auto_acc.resolved_device, DeviceMode::Cpu);
+        assert_eq!(auto_acc.onnx_primary_provider, CPU_EP);
+        assert!(auto_acc.warnings.is_empty());
+
+        let cuda_fb = resolve_accelerator_with_report_and_limits(
+            DeviceMode::Cuda,
+            0,
+            false,
+            &cpu_host_with_gpu_ort,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(cuda_fb.resolved_device, DeviceMode::Cpu);
+        assert!(
+            cuda_fb
+                .warnings
+                .iter()
+                .any(|w| w.contains("no live NVIDIA CUDA GPU hardware"))
+        );
+        assert!(
+            !cuda_fb
+                .warnings
+                .iter()
+                .any(|w| w.contains("CUDAExecutionProvider is unavailable"))
+        );
+
+        let cuda_strict = resolve_accelerator_with_report_and_limits(
+            DeviceMode::Cuda,
+            0,
+            true,
+            &cpu_host_with_gpu_ort,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(cuda_strict, PdfToCsvError::Runtime(_)));
+
+        let rocm_strict = resolve_accelerator_with_report_and_limits(
+            DeviceMode::Rocm,
+            0,
+            true,
+            &cpu_host_with_gpu_ort,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(rocm_strict, PdfToCsvError::Runtime(_)));
+
+        // probe_hardware_with_host_and_limits with 0 host GPUs never reports cuda/rocm available.
+        let empty = tempfile::tempdir().unwrap();
+        let probed = probe_hardware_with_host_and_limits(
+            Some(empty.path()),
+            Vec::new(),
+            false,
+            Vec::new(),
+            None,
+            None,
+        );
+        assert!(!probed.cuda_available);
+        assert!(!probed.rocm_available);
+        assert_eq!(probed.recommended_device, DeviceMode::Cpu);
+
+        // Linux `/dev/nvidia*` devfs fallback counts only numeric `nvidia<N>` nodes when `nvidiactl` exists.
+        let fake_dev = empty.path().join("dev");
+        std::fs::create_dir_all(&fake_dev).unwrap();
+        std::fs::write(fake_dev.join("nvidia0"), b"").unwrap();
+        assert_eq!(detect_nvidia_devfs_gpu_count(&fake_dev), 0);
+        std::fs::write(fake_dev.join("nvidiactl"), b"").unwrap();
+        std::fs::write(fake_dev.join("nvidia1"), b"").unwrap();
+        std::fs::write(fake_dev.join("nvidia-uvm"), b"").unwrap();
+        assert_eq!(detect_nvidia_devfs_gpu_count(&fake_dev), 2);
     }
 }

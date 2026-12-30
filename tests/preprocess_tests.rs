@@ -579,3 +579,139 @@ fn normalize_ocr_homoglyphs_nfd_combining_marks_and_greek_uk_i() {
         "\u{0406}\u{0457}\u{0436}\u{0430}"
     );
 }
+
+#[test]
+fn deskew_image_caps_rotated_canvas_against_pixel_budget() {
+    use pdf_table_extractor::preprocess::deskew_image_with_budget;
+
+    let (w, h) = (2400u32, 400u32);
+    let mut base = RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
+    for y in [110, 170, 230, 290] {
+        draw_thick_line(&mut base, 300, y, 2100, y, 3);
+    }
+    for x in [300, 900, 1500, 2100] {
+        draw_thick_line(&mut base, x, 110, x, 290, 3);
+    }
+    let rad = 10.0_f64.to_radians();
+    let c = rad.cos();
+    let s = rad.sin();
+    let cx = (w as f64) * 0.5;
+    let cy = (h as f64) * 0.5;
+    let tx = (1.0 - c) * cx - s * cy;
+    let ty = s * cx + (1.0 - c) * cy;
+    let tilted = warp_affine_rgb(
+        &base,
+        [
+            c as f32, s as f32, tx as f32, -s as f32, c as f32, ty as f32,
+        ],
+        w,
+        h,
+        [255, 255, 255],
+    );
+    let in_pixels = u64::from(tilted.width()) * u64::from(tilted.height());
+
+    // 1. Tight pixel budget allows input but forbids canvas expansion -> keeps original (w, h) while deskewing.
+    let (capped_img, angle) = deskew_image_with_budget(&tilted, 15.0, Some(in_pixels + 1000));
+    assert!(
+        (6.0..=13.0).contains(&angle.abs()),
+        "expected ~10° tilt, got {angle}"
+    );
+    assert_eq!(capped_img.dimensions(), tilted.dimensions());
+    assert!(u64::from(capped_img.width()) * u64::from(capped_img.height()) <= in_pixels + 1000);
+    let residual = estimate_skew_angle(&rgb_to_gray(&capped_img));
+    assert!(residual.abs() < 1.0, "residual={residual}");
+
+    // 2. Budget smaller than input skips rotation cleanly with angle == 0.0.
+    let (skipped_img, skipped_angle) = deskew_image_with_budget(&tilted, 15.0, Some(in_pixels / 2));
+    assert_eq!(skipped_angle, 0.0);
+    assert_eq!(skipped_img.dimensions(), tilted.dimensions());
+
+    // 3. preprocess_page honors max_page_pixels = None (unlimited) vs Some(small_cap) (skip).
+    let cfg_unlimited = ExtractionConfig {
+        deskew: true,
+        denoise: false,
+        max_page_pixels: None,
+        ..Default::default()
+    };
+    let out_unlimited = preprocess_page(
+        PageImage::new(1, 0, tilted.clone(), PageSourceMode::Image),
+        &cfg_unlimited,
+    );
+    assert!(
+        (6.0..=13.0).contains(&out_unlimited.skew_angle.abs()),
+        "expected preprocess_page with max_page_pixels=None to deskew, got {}",
+        out_unlimited.skew_angle
+    );
+    assert!(
+        u64::from(out_unlimited.width) * u64::from(out_unlimited.height) > in_pixels,
+        "unlimited pixel budget should allow expanded rotated canvas"
+    );
+
+    let cfg_capped = ExtractionConfig {
+        deskew: true,
+        denoise: false,
+        max_page_pixels: Some(in_pixels / 2),
+        ..Default::default()
+    };
+    let out_capped = preprocess_page(
+        PageImage::new(1, 0, tilted, PageSourceMode::Image),
+        &cfg_capped,
+    );
+    assert_eq!(out_capped.skew_angle, 0.0);
+}
+
+#[test]
+fn preprocess_page_denoise_refreshes_ensure_full_rgb_and_guards_empty_inputs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Empty / zero-dimension images never panic.
+    for (ew, eh) in [(0u32, 0u32), (0, 50), (50, 0)] {
+        let empty = RgbImage::new(ew, eh);
+        let (out_d, ang) = deskew_image(&empty, 15.0);
+        assert_eq!(ang, 0.0);
+        assert_eq!(out_d.dimensions(), (ew, eh));
+        let out_n = denoise_image(&empty);
+        assert_eq!(out_n.dimensions(), (ew, eh));
+        let empty_gray = GrayImage::new(ew, eh);
+        assert_eq!(estimate_skew_angle(&empty_gray), 0.0);
+    }
+
+    // 2. preprocess_page(..., denoise=true) with skew_angle == 0 wraps ensure_full_rgb lazily
+    //    so upgrading later returns denoised RGB instead of stale un-denoised raw RGB.
+    let mut raw_full_rgb = RgbImage::new(200, 200);
+    for y in 0..200u32 {
+        for x in 0..200u32 {
+            let noise = (((x * 37 + y * 73) % 51) as i32) - 25;
+            let v = (220 + noise).clamp(0, 255) as u8;
+            raw_full_rgb.put_pixel(x, y, Rgb([v, v, v]));
+        }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let raw_cb = raw_full_rgb.clone();
+    let gray_thumb = rgb_to_gray(&raw_full_rgb);
+    let mut page = PageImage::new(1, 0, RgbImage::new(0, 0), PageSourceMode::Render);
+    page.width = 200;
+    page.height = 200;
+    page.gray = Some(gray_thumb);
+    page.ensure_full_rgb = Some(Arc::new(move || {
+        calls_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(raw_cb.clone())
+    }));
+
+    let cfg = ExtractionConfig {
+        deskew: true,
+        denoise: true,
+        ..Default::default()
+    };
+    let out = preprocess_page(page, &cfg);
+    assert_eq!(out.skew_angle, 0.0);
+    assert!(out.ensure_full_rgb.is_some());
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "callback must remain lazy");
+
+    let upgraded = out.ensure_full_rgb.as_ref().unwrap()().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let expected = denoise_image(&raw_full_rgb);
+    assert_eq!(upgraded.as_raw(), expected.as_raw());
+    assert_ne!(upgraded.as_raw(), raw_full_rgb.as_raw());
+}

@@ -553,8 +553,8 @@ pub fn detect_borderless_tables(
         let run_span = (max_seg_x - min_seg_x).max(1.0);
         let has_wide_band = bands
             .iter()
-            .any(|&(bx1, bx2)| (bx2 - bx1) >= 0.45 * run_span);
-        if bands.len() < 2 || (bands.len() <= 2 && has_wide_band && run.len() >= 5) {
+            .any(|&(bx1, bx2)| (bx2 - bx1) >= 0.35 * run_span);
+        if bands.len() < 2 || (has_wide_band && run.len() >= 5) {
             let run_tok_lines: Vec<Vec<&OcrToken>> = run
                 .iter()
                 .map(|&li| lines[li].iter().map(|&ti| remaining[ti]).collect())
@@ -687,26 +687,69 @@ pub fn build_roi_scoped_table_grid_with_options(
     let med_h = median_f64(&heights);
     let roi_w = (rx2 - rx1).max(1);
 
-    let find_bands = |gap_mult: f64, width_ratio: f64, merge_mult: f64| -> Vec<(f64, f64)> {
+    type BandSearchResult<'a> = (Vec<(f64, f64)>, Vec<Vec<&'a OcrToken>>, Vec<(f64, f64)>);
+    let find_bands = |gap_mult: f64, width_ratio: f64, merge_mult: f64| -> BandSearchResult<'_> {
         let gap_thr = (med_h * gap_mult).max(f64::from(roi_w) * width_ratio);
+        let mut multi_lines = Vec::new();
         let mut multi_segs = Vec::new();
         for ln in &lines {
             let segs = split_line_into_columns(&roi_tokens, ln, gap_thr);
             if segs.len() >= 2 {
+                multi_lines.push(ln.iter().map(|&ti| roi_tokens[ti]).collect());
                 multi_segs.extend(segs);
             }
         }
         if multi_segs.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new(), Vec::new());
         }
-        merge_x_bands(&multi_segs, med_h * merge_mult)
+        let merged = merge_x_bands(&multi_segs, med_h * merge_mult);
+        (merged, multi_lines, multi_segs)
     };
 
-    let mut bands = find_bands(1.6, 0.03, 0.4);
+    let mut used_tight = false;
+    let (mut bands, mut multi_lines, mut multi_segs) = find_bands(1.6, 0.03, 0.4);
     if bands.len() < 2 && tight_native_gaps {
         // PDFium `loose=True` font-metric boxes are ~1.6-2.1x taller than tight ink boxes; retry
         // with an EM-height-compensated gap threshold so compact digital tables don't collapse.
-        bands = find_bands(0.95, 0.025, 0.25);
+        let (tight_bands, tight_lines, tight_segs) = find_bands(0.95, 0.025, 0.25);
+        if tight_bands.len() >= 2 || tight_lines.len() > multi_lines.len() {
+            bands = tight_bands;
+            multi_lines = tight_lines;
+            multi_segs = tight_segs;
+            used_tight = true;
+        }
+    }
+
+    if multi_lines.len() >= 3 {
+        let min_seg_x = multi_segs.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
+        let max_seg_x = multi_segs
+            .iter()
+            .map(|s| s.1)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let span = (max_seg_x - min_seg_x).max(1.0);
+        let has_wide_band = bands.iter().any(|&(bx1, bx2)| (bx2 - bx1) >= 0.35 * span);
+        if bands.len() < 2 || (has_wide_band && multi_lines.len() >= 4) {
+            let primary_gw = if used_tight {
+                (med_h * 0.50).max(f64::from(roi_w) * 0.025)
+            } else {
+                (med_h * 0.70).max(f64::from(roi_w) * 0.03)
+            };
+            let secondary_gw = if used_tight {
+                (med_h * 0.30).max(f64::from(roi_w) * 0.015)
+            } else {
+                (med_h * 0.45).max(f64::from(roi_w) * 0.02)
+            };
+            let consensus_bands = find_consensus_column_bands_refs(
+                &multi_lines,
+                primary_gw,
+                secondary_gw,
+                0.34,
+                0.45,
+            );
+            if consensus_bands.len() >= 2 && consensus_bands.len() > bands.len() {
+                bands = consensus_bands;
+            }
+        }
     }
     if bands.len() < 2 {
         return None;

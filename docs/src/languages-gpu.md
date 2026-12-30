@@ -6,7 +6,8 @@ OCR defaults to English (`en`). Built-in packs cover 51 languages across 15 Rapi
 
 | Script group | Language codes | Notes |
 | :--- | :--- | :--- |
-| English & Latin | `en`, `latin`, `de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`, `sv`, `da`, `fi`, `no`, `cs`, `hu`, `ro`, `tr`, `vi`, `id`, `ms`, `tl`, `sw`, `uz`, `az`, `af`, `ca`, `hr` | Default `PP-OCRv6` in one pass |
+| English & Named Latin | `en`, `de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`, `sv`, `da`, `fi`, `no`, `cs`, `hu`, `ro`, `tr`, `vi`, `id`, `ms`, `tl`, `sw`, `uz`, `az`, `af`, `ca`, `hr` | Routed directly to `PP-OCRv6` (`PP-OCRv6_rec_small`) in both `--lang auto` and explicit `--lang <code>` modes (no separate model download beyond `en`) |
+| Latin (legacy / regional aliases) | `latin` (aliases: `sk`, `sl`, `lt`, `lv`, `et`, `is`, …) | Dedicated RapidOCR `LATIN` (`latin_PP-OCRv5`) model retained for explicit `--lang latin` and regional aliases |
 | Chinese & Japanese | `zh`, `zh_tw`, `ja` | Default `PP-OCRv6` in one pass |
 | Cyrillic & East Slavic | `cyrillic`, `ru`, `uk`, `bg`, `sr`, `be`, `eslav` | Dedicated Cyrillic / East Slavic models |
 | Arabic script (RTL) | `ar`, `fa`, `ur` | Built-in Rust BiDi + Arabic shaping |
@@ -69,4 +70,4 @@ pdf2csv-tables extract scanned.pdf --device rocm --gpu-id 0 --strict-device -o o
 - `--device auto` selects NVIDIA CUDA or AMD ROCm/MIGraphX when available and falls back to CPU otherwise; CoreML and DirectML are explicitly opt-in via `--device coreml` / `--device directml`. Pass `--strict-device` to fail fast instead of falling back.
 - Visual layout selects `docling_layout_egret_medium.onnx` (CPU Conv-INT8, 40.4 MB) on CPU and `docling_layout_egret_medium_fp32.onnx` (FP32, 78.5 MB) on GPU execution providers.
 - Document orientation (`pp_lcnet_doc_ori.onnx`) runs on CPU (~1 ms).
-- Parallel workers clamp to `1` (`SessionPool` size `1`) when a GPU provider is active to protect VRAM; CPU threading respects Linux cgroup v1/v2 CPU quotas.
+- Parallel workers clamp to `1` (`SessionPool` size `1`) when a GPU provider is active and ONNX/OCR could execute to protect VRAM (pure-native digital fast-path runs still parallelize on CPU); CPU threading respects Linux cgroup v1/v2 CPU quotas.

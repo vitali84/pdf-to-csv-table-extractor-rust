@@ -215,7 +215,7 @@ jobs:
           else
             RELEASE_FLAGS=(--title "${GITHUB_REF_NAME}" --generate-notes)
             if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
-              RELEASE_FLAGS+=(--prerelease)
+              RELEASE_FLAGS+=(--prerelease --latest=false)
             else
               RELEASE_FLAGS+=(--latest)
             fi
@@ -232,16 +232,29 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v4
-      - name: Determine container image version tag
+      - name: Determine container image version tags
         id: meta
         shell: bash
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            echo "tag=${GITHUB_REF_NAME}" >> "${GITHUB_OUTPUT}"
+            TAG="${GITHUB_REF_NAME}"
           else
             PKG_VER="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
-            echo "tag=v${PKG_VER}" >> "${GITHUB_OUTPUT}"
+            TAG="v${PKG_VER}"
           fi
+          owner_lower="${REPO_OWNER,,}"
+          image="ghcr.io/${owner_lower}/pdf-to-csv-table-extractor-rust"
+          {
+            echo "tag=${TAG}"
+            echo "tags<<EOF"
+            echo "${image}:${TAG}"
+            if [[ "${TAG}" != *-* ]]; then
+              echo "${image}:latest"
+            fi
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -256,14 +269,12 @@ jobs:
           push: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/pdf-to-csv-table-extractor-rust:${{ steps.meta.outputs.tag }}
-            ghcr.io/${{ github.repository_owner }}/pdf-to-csv-table-extractor-rust:latest
+          tags: ${{ steps.meta.outputs.tags }}
 
   update-homebrew:
     name: Update Homebrew tap formula (optional)
     needs: [github-release]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

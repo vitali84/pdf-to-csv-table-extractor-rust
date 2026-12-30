@@ -1293,7 +1293,17 @@ impl<'a> IntoIterator for &'a ExtractionResult {
 }
 
 /// Atomically write `data` to `path` via a sibling temporary file, fsync, and rename.
+///
+/// Refuses to write through an existing symlink at `path`.
 pub fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<PathBuf> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(PdfToCsvError::Security(format!(
+            "Refusing to write to symlink path: {}",
+            path.display()
+        )));
+    }
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),

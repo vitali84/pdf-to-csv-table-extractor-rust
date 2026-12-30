@@ -44,24 +44,44 @@ pub(crate) struct BorderedScratch {
 }
 
 /// Cluster sorted 1-D foreground coordinates within `tolerance` into rounded centroids.
-fn cluster_1d_positions(indices: &[u32], tolerance: u32) -> Vec<u32> {
+///
+/// Groups contiguous peak pixel runs (`delta <= 2`) into run centroids first, then merges run
+/// centroids within `tolerance` of the active cluster's mean position so edge-to-edge
+/// single-linkage chaining cannot collapse dense multi-row or multi-column tables.
+fn cluster_1d_positions(indices: &[i32], tolerance: i32) -> Vec<i32> {
     if indices.is_empty() {
         return Vec::new();
     }
-    let mut clusters: Vec<(u64, usize, u32)> = vec![(u64::from(indices[0]), 1, indices[0])];
+    let mut runs: Vec<(i64, usize, i32)> = vec![(i64::from(indices[0]), 1, indices[0])];
     for &val in &indices[1..] {
-        let last = clusters.last_mut().expect("non-empty clusters");
-        if val.saturating_sub(last.2) <= tolerance {
-            last.0 += u64::from(val);
+        let last = runs.last_mut().expect("non-empty runs");
+        if val - last.2 <= 2 {
+            last.0 += i64::from(val);
             last.1 += 1;
             last.2 = val;
         } else {
-            clusters.push((u64::from(val), 1, val));
+            runs.push((i64::from(val), 1, val));
         }
     }
+
+    let mut clusters: Vec<(i64, usize)> = Vec::with_capacity(runs.len());
+    clusters.push((runs[0].0, runs[0].1));
+    let tol = f64::from(tolerance);
+    for &(run_sum, run_len, _) in &runs[1..] {
+        let run_center = (run_sum as f64) / (run_len as f64);
+        let last = clusters.last_mut().expect("non-empty clusters");
+        let cluster_center = (last.0 as f64) / (last.1 as f64);
+        if run_center - cluster_center <= tol {
+            last.0 += run_sum;
+            last.1 += run_len;
+        } else {
+            clusters.push((run_sum, run_len));
+        }
+    }
+
     clusters
         .into_iter()
-        .map(|(sum, len, _)| ((sum as f64) / (len as f64)).round_ties_even() as u32)
+        .map(|(sum, len)| ((sum as f64) / (len as f64)).round_ties_even() as i32)
         .collect()
 }
 
@@ -331,6 +351,10 @@ fn detect_horizontal_merges(
     }
 
     let twu = roi_w as usize;
+    // Scale horizontal probe half-width moderately with ROI height so slightly tilted
+    // (~0.35-0.40 deg) tall vertical dividers remain inside the strip at top/bottom rows,
+    // while bounding by adjacent column widths so narrow columns never bleed into neighbors.
+    let base_half_w = ((f64::from(roi_h) * 0.004) as u32).clamp(4, 10);
     let mut merges = Vec::new();
 
     for r in 0..num_rows {
@@ -350,8 +374,12 @@ fn detect_horizontal_merges(
 
         let mut c_start = 0usize;
         for (c, &x_div) in x_rel.iter().enumerate().take(num_cols).skip(1) {
-            let sx1 = x_div.saturating_sub(4) as usize;
-            let sx2 = (x_div + 5).min(roi_w) as usize;
+            let adj_min_w = x_div
+                .saturating_sub(x_rel[c - 1])
+                .min(x_rel[c + 1].saturating_sub(x_div));
+            let half_w = base_half_w.min((adj_min_w / 3).max(1));
+            let sx1 = x_div.saturating_sub(half_w) as usize;
+            let sx2 = (x_div + half_w + 1).min(roi_w) as usize;
             let mut rows_with_v = 0usize;
             if sx1 < sx2 {
                 for y in sy1..sy2 {
@@ -375,6 +403,92 @@ fn detect_horizontal_merges(
     }
 
     merges
+}
+
+/// Return `true` when a high-solid-fill ROI is a genuine regular shaded/zebra bordered table.
+#[allow(clippy::too_many_arguments)]
+fn is_regular_shaded_table_grid(
+    j_view: RoiPlaneView<'_>,
+    solid_full: &[u8],
+    page_w: usize,
+    tx: usize,
+    ty: usize,
+    tw: u32,
+    th: u32,
+    solid_ratio: f64,
+    y_rel: &[u32],
+    x_rel: &[u32],
+) -> bool {
+    let num_rows = y_rel.len().saturating_sub(1);
+    let num_cols = x_rel.len().saturating_sub(1);
+    if num_rows < 3 || num_cols < 2 {
+        return false;
+    }
+
+    let mut min_rh = u32::MAX;
+    let mut max_rh = 0u32;
+    for pair in y_rel.windows(2) {
+        let rh = pair[1].saturating_sub(pair[0]);
+        min_rh = min_rh.min(rh);
+        max_rh = max_rh.max(rh);
+    }
+    if min_rh < 16 || (f64::from(max_rh) / f64::from(min_rh)) > 2.75 {
+        return false;
+    }
+
+    let twu = tw as usize;
+    let expected_joints = (num_rows + 1) * (num_cols + 1);
+    let mut grid_hits = 0usize;
+    for &y in y_rel {
+        let y0 = y.saturating_sub(6) as usize;
+        let y1 = (y + 7).min(th) as usize;
+        for &x in x_rel {
+            let x0 = x.saturating_sub(6) as usize;
+            let x1 = (x + 7).min(tw) as usize;
+            let mut hit = false;
+            if x0 < x1 {
+                for ry in y0..y1 {
+                    if j_view.row(ry, twu)[x0..x1].iter().any(|&p| p > 0) {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if hit {
+                grid_hits += 1;
+            }
+        }
+    }
+    let joint_completeness = (grid_hits as f64) / (expected_joints as f64);
+    if joint_completeness < 0.85 {
+        return false;
+    }
+
+    if solid_ratio < 0.80 {
+        // Zebra-striped or dark header/subtotal table: confirm at least one light/unshaded row.
+        for r in 0..num_rows {
+            let iy1 = (y_rel[r] + 4).min(y_rel[r + 1]) as usize;
+            let iy2 = y_rel[r + 1].saturating_sub(4).max(y_rel[r]) as usize;
+            if iy2 > iy1 {
+                let mut nz = 0usize;
+                for ry in iy1..iy2 {
+                    let src_row = (ty + ry) * page_w + tx;
+                    nz += solid_full[src_row..src_row + twu]
+                        .iter()
+                        .filter(|&&v| v > 0)
+                        .count();
+                }
+                let row_solid = (nz as f64) / (((iy2 - iy1) * twu) as f64);
+                if row_solid <= 0.20 {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Fully dark-themed bordered table (light rules on dark cells): require stronger grid proof.
+    num_rows >= 4 && num_cols >= 3 && joint_completeness >= 0.90
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -509,8 +623,86 @@ fn extract_grid_in_roi(
         return None;
     }
 
+    // Projection coverage >= 35% detects dividers even across merged cells.
+    // Symmetric +/-2px projection bands keep slightly skewed (~0.35-0.40 deg) horizontal and
+    // vertical rules cleanly above the 35% threshold without shifting rule centroids.
+    // Zero-pad `v_roi` horizontally by `v_pad = 2` during 1x5 horizontal dilation so outer
+    // left/right borders near x=0 or x=tw-1 expand symmetrically without inward centroid shift.
+    const V_PAD: usize = 2;
+    roi_scratch.row_or.resize(twu, 0);
+    roi_scratch.col_proj.resize(twu + 2 * V_PAD, 0);
+    let row_or = &mut roi_scratch.row_or[..twu];
+    let col_proj = &mut roi_scratch.col_proj[..twu + 2 * V_PAD];
+    col_proj.fill(0);
+
+    let row_thr = ((f64::from(tw) * 0.35) as usize).max(20);
+    let col_thr = ((f64::from(th) * 0.35) as usize).max(16);
+
+    let mut row_peaks: Vec<i32> = Vec::new();
+    for ry in 0..thu {
+        let y_lo = ry.saturating_sub(2);
+        let y_hi = (ry + 2).min(thu - 1);
+        if h_row_nz[y_lo..=y_hi].iter().any(|&nz| nz) {
+            row_or.copy_from_slice(h_view.row(y_lo, twu));
+            for (sy, &nz) in h_row_nz.iter().enumerate().take(y_hi + 1).skip(y_lo + 1) {
+                if !nz {
+                    continue;
+                }
+                let srow = h_view.row(sy, twu);
+                for (acc, &v) in row_or.iter_mut().zip(srow.iter()) {
+                    *acc |= v;
+                }
+            }
+            let h_count = row_or.iter().filter(|&&v| v > 0).count();
+            if h_count >= row_thr {
+                row_peaks.push(ry as i32);
+            }
+        }
+
+        let vr_row = v_view.row(ry, twu);
+        let mut win: u8 = 0;
+        for (p, col_cnt) in col_proj.iter_mut().enumerate() {
+            let incoming = u8::from(p < twu && vr_row[p] > 0);
+            win = ((win << 1) | incoming) & 0x1F;
+            *col_cnt += usize::from(win != 0);
+        }
+    }
+    let col_peaks: Vec<i32> = col_proj
+        .iter()
+        .enumerate()
+        .filter_map(|(p, &cnt)| (cnt >= col_thr).then_some(p as i32 - V_PAD as i32))
+        .collect();
+
+    // Cap clustering tolerance to physical rule-thickness bounds so dense 60+ row/col tables
+    // never collapse into merged super-rows or super-columns. Allow a slightly wider outer-edge
+    // tolerance proportional to the orthogonal span so slightly tilted (~0.40 deg) outer borders
+    // do not spawn phantom ~10px edge slivers via `ensure_bounds`.
+    let row_tol = ((f64::from(th) * 0.005) as u32).clamp(6, 12);
+    let col_tol = ((f64::from(tw) * 0.005) as u32).clamp(6, 12);
+    let row_edge_tol = row_tol.max((((f64::from(tw) * 0.006) as u32) + 4).min(18));
+    let col_edge_tol = col_tol.max((((f64::from(th) * 0.006) as u32) + 4).min(18));
+
+    let y_clustered: Vec<u32> = cluster_1d_positions(&row_peaks, row_tol as i32)
+        .into_iter()
+        .map(|y| y.clamp(0, (th - 1) as i32) as u32)
+        .collect();
+    let x_clustered: Vec<u32> = cluster_1d_positions(&col_peaks, col_tol as i32)
+        .into_iter()
+        .map(|x| x.clamp(0, (tw - 1) as i32) as u32)
+        .collect();
+
+    let y_rel = filter_close_coords(&ensure_bounds(y_clustered, 0, th - 1, row_edge_tol), 10);
+    let x_rel = filter_close_coords(&ensure_bounds(x_clustered, 0, tw - 1, col_edge_tol), 10);
+
+    let num_rows = y_rel.len().saturating_sub(1);
+    let num_cols = x_rel.len().saturating_sub(1);
+    if num_rows < min_rows.max(1) || num_cols < min_cols.max(1) {
+        return None;
+    }
+
     // Reject high-contrast embedded photographs/graphics whose "grid lines" are merely adaptive
-    // edges wrapping thick solid dark blocks (e.g. equipment frames or dark panels).
+    // edges wrapping thick solid dark blocks, while preserving crisp dark-shaded or zebra-striped
+    // bordered tables with regular multi-row/multi-column grid structure.
     if tw >= 120 && th >= 100 {
         let mut solid_count = 0usize;
         for ry in 0..thu {
@@ -548,81 +740,24 @@ fn extract_grid_in_roi(
                     }
                 }
             }
-            if line_px > 0 && (on_solid_px as f64 / line_px as f64) >= 0.70 {
+            if line_px > 0
+                && (on_solid_px as f64 / line_px as f64) >= 0.70
+                && !is_regular_shaded_table_grid(
+                    j_view,
+                    solid_full,
+                    pw,
+                    tx as usize,
+                    ty as usize,
+                    tw,
+                    th,
+                    solid_ratio,
+                    &y_rel,
+                    &x_rel,
+                )
+            {
                 return None;
             }
         }
-    }
-
-    // Projection coverage >= 35% detects dividers even across merged cells.
-    // Combining rows [ry-2 ..= ry+2] matches a 1x5 vertical dilation without allocating `h_roi`.
-    roi_scratch.row_or.resize(twu, 0);
-    roi_scratch.col_proj.resize(twu, 0);
-    let row_or = &mut roi_scratch.row_or[..twu];
-    let col_proj = &mut roi_scratch.col_proj[..twu];
-    col_proj.fill(0);
-
-    let row_thr = ((f64::from(tw) * 0.35) as usize).max(20);
-    let col_thr = ((f64::from(th) * 0.35) as usize).max(16);
-
-    let mut row_peaks = Vec::new();
-    for ry in 0..thu {
-        let y_lo = ry.saturating_sub(2);
-        let y_hi = (ry + 2).min(thu - 1);
-        if h_row_nz[y_lo..=y_hi].iter().any(|&nz| nz) {
-            row_or.copy_from_slice(h_view.row(y_lo, twu));
-            for (sy, &nz) in h_row_nz.iter().enumerate().take(y_hi + 1).skip(y_lo + 1) {
-                if !nz {
-                    continue;
-                }
-                let srow = h_view.row(sy, twu);
-                for (acc, &v) in row_or.iter_mut().zip(srow.iter()) {
-                    *acc |= v;
-                }
-            }
-            let h_count = row_or.iter().filter(|&&v| v > 0).count();
-            if h_count >= row_thr {
-                row_peaks.push(ry as u32);
-            }
-        }
-
-        let vr_row = v_view.row(ry, twu);
-        for (col_cnt, &v) in col_proj.iter_mut().zip(vr_row.iter()) {
-            *col_cnt += usize::from(v > 0);
-        }
-    }
-    let col_peaks: Vec<u32> = col_proj
-        .iter()
-        .enumerate()
-        .filter_map(|(rx, &cnt)| (cnt >= col_thr).then_some(rx as u32))
-        .collect();
-
-    let row_tol = ((f64::from(th) * 0.015) as u32).max(6);
-    let col_tol = ((f64::from(tw) * 0.015) as u32).max(6);
-
-    let y_rel = filter_close_coords(
-        &ensure_bounds(
-            cluster_1d_positions(&row_peaks, row_tol),
-            0,
-            th - 1,
-            row_tol,
-        ),
-        10,
-    );
-    let x_rel = filter_close_coords(
-        &ensure_bounds(
-            cluster_1d_positions(&col_peaks, col_tol),
-            0,
-            tw - 1,
-            col_tol,
-        ),
-        10,
-    );
-
-    let num_rows = y_rel.len().saturating_sub(1);
-    let num_cols = x_rel.len().saturating_sub(1);
-    if num_rows < min_rows.max(1) || num_cols < min_cols.max(1) {
-        return None;
     }
 
     // Reject dense graph-paper / engineering plot grids whose cells are far too small for text.
@@ -694,7 +829,7 @@ pub(crate) fn detect_bordered_tables_with_scratch(
     let s_slice = &scratch.solid[..px_count];
     let labels_slice = &scratch.labels[..px_count];
 
-    let mut grids: Vec<DetectedGrid> =
+    let grids: Vec<DetectedGrid> =
         if candidates.len() > 1 && rayon::current_thread_index().is_none() {
             candidates
                 .par_iter()
@@ -739,27 +874,87 @@ pub(crate) fn detect_bordered_tables_with_scratch(
                 .collect()
         };
 
-    // Drop grids completely contained inside another already-detected larger grid.
-    grids.sort_by_key(|g| {
+    // Drop coarse outer border frames (e.g. 1-row page/form borders or single-cell containers)
+    // that enclose genuine finer nested bordered tables, then deduplicate remaining contained grids.
+    let mut superseded_outer = vec![false; grids.len()];
+    for (i, outer) in grids.iter().enumerate() {
+        let outer_area = u64::from(outer.x2.saturating_sub(outer.x1))
+            * u64::from(outer.y2.saturating_sub(outer.y1));
+        for (j, inner) in grids.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let inner_area = u64::from(inner.x2.saturating_sub(inner.x1))
+                * u64::from(inner.y2.saturating_sub(inner.y1));
+            if inner_area >= outer_area {
+                continue;
+            }
+            if grid_contains(outer, inner, 5) && is_coarse_outer_frame(outer, inner) {
+                superseded_outer[i] = true;
+                break;
+            }
+        }
+    }
+
+    let mut remaining_grids: Vec<DetectedGrid> = grids
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, g)| (!superseded_outer[idx]).then_some(g))
+        .collect();
+
+    remaining_grids.sort_by_key(|g| {
         let area = u64::from(g.x2.saturating_sub(g.x1)) * u64::from(g.y2.saturating_sub(g.y1));
         (Reverse(area), g.y1, g.x1, g.x2, g.y2)
     });
 
-    let mut filtered: Vec<DetectedGrid> = Vec::with_capacity(grids.len());
-    for cand in grids {
-        let contained = filtered.iter().any(|existing| {
-            cand.x1 >= existing.x1.saturating_sub(5)
-                && cand.y1 >= existing.y1.saturating_sub(5)
-                && cand.x2 <= existing.x2.saturating_add(5)
-                && cand.y2 <= existing.y2.saturating_add(5)
-        });
-        if !contained {
-            filtered.push(cand);
+    let mut filtered: Vec<DetectedGrid> = Vec::with_capacity(remaining_grids.len());
+    for cand in remaining_grids {
+        if filtered
+            .iter()
+            .any(|existing| grid_contains(existing, &cand, 5))
+        {
+            continue;
         }
+        filtered.push(cand);
     }
 
     filtered.sort_by_key(|g| (g.y1, g.x1, g.y2, g.x2));
     filtered
+}
+
+fn grid_contains(outer: &DetectedGrid, inner: &DetectedGrid, margin: u32) -> bool {
+    inner.x1 >= outer.x1.saturating_sub(margin)
+        && inner.y1 >= outer.y1.saturating_sub(margin)
+        && inner.x2 <= outer.x2.saturating_add(margin)
+        && inner.y2 <= outer.y2.saturating_add(margin)
+}
+
+fn grid_inside_single_cell(outer: &DetectedGrid, inner: &DetectedGrid, margin: u32) -> bool {
+    for r in 0..outer.num_rows() {
+        let (ry1, ry2) = (outer.row_bounds[r], outer.row_bounds[r + 1]);
+        if inner.y1 >= ry1.saturating_sub(margin) && inner.y2 <= ry2.saturating_add(margin) {
+            for c in 0..outer.num_cols() {
+                let (cx1, cx2) = (outer.col_bounds[c], outer.col_bounds[c + 1]);
+                if inner.x1 >= cx1.saturating_sub(margin) && inner.x2 <= cx2.saturating_add(margin)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_coarse_outer_frame(outer: &DetectedGrid, inner: &DetectedGrid) -> bool {
+    if inner.num_rows() < 2 {
+        return false;
+    }
+    let outer_cells = outer.num_rows() * outer.num_cols();
+    let inner_cells = inner.num_rows() * inner.num_cols();
+    if outer.num_rows() == 1 && inner_cells > outer_cells {
+        return true;
+    }
+    grid_inside_single_cell(outer, inner, 5) && inner_cells >= 6.max(outer_cells * 2)
 }
 
 /// Detect all bordered tables and their cell grids on a grayscale page image.
@@ -831,7 +1026,7 @@ mod tests {
         BorderedScratch, build_dilated_joints_and_grid_3x3, detect_bordered_tables,
         detect_bordered_tables_with_scratch, filter_close_coords,
     };
-    use crate::cv_ops::{KernelShape, dilate};
+    use crate::cv_ops::{ComponentStats, KernelShape, dilate};
 
     #[test]
     fn filter_close_coords_deduplicates_adjacent_lines() {
@@ -936,5 +1131,86 @@ mod tests {
         let mut g = Vec::new();
         super::build_3x3_band(&[], &[], 0, 10, 0, &mut j, &mut g);
         super::build_3x3_band(&[], &[], 10, 0, 0, &mut j, &mut g);
+    }
+
+    #[test]
+    fn cluster_1d_positions_preserves_periodic_dense_bands_and_unbiased_outer_borders() {
+        // Periodic 7px-wide peak bands spaced 18px apart stay separate even with tolerance=12
+        // (edge gap 11px <= 12, centroid gap 18px > 12).
+        let mut peaks: Vec<i32> = Vec::new();
+        for k in 0..20i32 {
+            for dx in 0..7i32 {
+                peaks.push(k * 18 + dx);
+            }
+        }
+        let clustered = super::cluster_1d_positions(&peaks, 12);
+        assert_eq!(clustered.len(), 20);
+
+        // Horizontal zero-padding around 1x5 col_proj dilation keeps outer vertical border
+        // centroids unbiased right at x=0 and x=tw-1 (no +1px / -1px inward shift).
+        let (th, tw) = (200u32, 401u32);
+        let (tx, ty) = (100u32, 50u32);
+        let (w, h) = (tx + tw + 20, ty + th + 20);
+        let len = (w as usize) * (h as usize);
+        let mut h_mask = vec![0u8; len];
+        let mut v_mask = vec![0u8; len];
+        let mut joints = vec![0u8; len];
+        let solid = vec![0u8; len];
+        let mut labels = vec![0u32; len];
+
+        for y in [1u32, 100, 198] {
+            for dy in 0..2 {
+                for x in 0..tw {
+                    h_mask[((ty + y + dy) * w + (tx + x)) as usize] = 255;
+                }
+            }
+        }
+        for (x1, x2) in [(0u32, 3u32), (199, 202), (398, 401)] {
+            for y in 1..199 {
+                for x in x1..x2 {
+                    v_mask[((ty + y) * w + (tx + x)) as usize] = 255;
+                }
+            }
+        }
+        for i in 0..len {
+            if h_mask[i] != 0 && v_mask[i] != 0 {
+                joints[i] = 255;
+            }
+        }
+        for y in ty..ty + th {
+            for x in tx..tx + tw {
+                labels[(y * w + x) as usize] = 1;
+            }
+        }
+        let stat = ComponentStats {
+            left: tx,
+            top: ty,
+            width: tw,
+            height: th,
+            area: tw * th,
+        };
+        let mut roi_scratch = super::RoiScratch::default();
+        let grid = super::extract_grid_in_roi(
+            &h_mask,
+            &v_mask,
+            &joints,
+            &solid,
+            (w, h),
+            &labels,
+            &[stat],
+            1,
+            stat,
+            1,
+            2,
+            &mut roi_scratch,
+        )
+        .expect("grid should be extracted");
+        // 3px bars at rel x=[0..3] (center 1), [199..202] (center 200), [398..401] (center 399):
+        // zero-padded 1x5 dilation preserves exact unbiased centers right on the ROI boundary.
+        assert_eq!(
+            grid.col_bounds,
+            vec![tx + 1, tx + 200, tx + 399],
+            "outer vertical borders must stay exact and unbiased"
+        );
     }
 }

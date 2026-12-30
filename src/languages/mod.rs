@@ -112,9 +112,9 @@ pub fn get_languages_dir(lang_dir: Option<&Path>) -> PathBuf {
 /// Register a custom [`LanguagePack`] in-process (highest resolution precedence).
 ///
 /// # Panics
-/// Panics if `pack.code` is invalid; use [`try_register_language`] for fallible registration.
+/// Panics if `pack.code` or `pack.rec_img_shape` is invalid; use [`try_register_language`] for fallible registration.
 pub fn register_language(pack: LanguagePack) {
-    try_register_language(pack).expect("invalid LanguagePack code passed to register_language");
+    try_register_language(pack).expect("invalid LanguagePack passed to register_language");
 }
 
 /// Fallibly register a custom [`LanguagePack`] in-process (highest resolution precedence).
@@ -126,6 +126,10 @@ pub fn try_register_language(pack: LanguagePack) -> Result<LanguagePack> {
             pack.code
         )));
     }
+    let valid_rec_img_shape = pack
+        .rec_img_shape
+        .map(catalog::validate_rec_img_shape)
+        .transpose()?;
     let normalized = LanguagePack {
         code: code.clone(),
         name: if pack.name.trim().is_empty() {
@@ -149,7 +153,7 @@ pub fn try_register_language(pack: LanguagePack) -> Result<LanguagePack> {
         model_path: pack.model_path,
         keys_path: pack.keys_path,
         det_model_path: pack.det_model_path,
-        rec_img_shape: pack.rec_img_shape,
+        rec_img_shape: valid_rec_img_shape,
         rec_pad_mode: pack.rec_pad_mode,
         rtl: pack.rtl,
         description: pack.description,
@@ -402,7 +406,7 @@ pub fn resolve_ocr_language(
                 det_model_spec: PP_OCRV6_DET_SMALL,
                 model_path: both_cached.then_some(m_path),
                 keys_path: both_cached.then_some(k_path),
-                det_model_path: cached_det,
+                det_model_path: p.det_model_path.clone().or(cached_det),
                 rec_img_shape: None,
                 rec_pad_mode: ext.rec_pad_mode,
                 rtl: p.rtl,
@@ -428,9 +432,9 @@ pub fn resolve_ocr_language(
                 keys_spec: None,
                 det_model_spec: PP_OCRV6_DET_SMALL,
                 model_path: cached_rec.is_file().then_some(cached_rec),
-                keys_path: None,
-                det_model_path: cached_det,
-                rec_img_shape: None,
+                keys_path: pack.and_then(|p| p.keys_path.clone()),
+                det_model_path: pack.and_then(|p| p.det_model_path.clone()).or(cached_det),
+                rec_img_shape: pack.and_then(|p| p.rec_img_shape),
                 rec_pad_mode: pack.map_or(RecPadMode::Zero, |p| p.rec_pad_mode),
                 rtl: pack.is_some_and(|p| p.rtl),
                 external_model_code: None,

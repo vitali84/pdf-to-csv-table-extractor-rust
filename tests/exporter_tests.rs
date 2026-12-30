@@ -744,3 +744,304 @@ fn ocr_lang_uncertain_omitted_when_false_and_serialized_when_true() {
         Some(&serde_json::json!(true))
     );
 }
+
+#[test]
+fn exporter_validation_degenerate_stem_and_utf8_byte_cap() -> Result<()> {
+    use pdf_table_extractor::exporter::safe_export_stem;
+
+    let dir = tempfile::tempdir()?;
+    let group = sample_group(true, None);
+    let result = ExtractionResult {
+        source_pdf: dir.path().join("doc.pdf"),
+        backend: "opencv".to_owned(),
+        resolved_device: DeviceMode::Cpu,
+        execution_provider: "CPUExecutionProvider".to_owned(),
+        total_pages: 1,
+        processed_pages: vec![1],
+        groups: vec![group.clone()],
+        ..Default::default()
+    };
+
+    // Invalid delimiters rejected across every export entry point.
+    for bad_delim in [':', '\n', ' '] {
+        let opts = CsvExportOptions {
+            delimiter: bad_delim,
+            ..Default::default()
+        };
+        assert!(render_group_csv_text(&group, &opts).is_err());
+        assert!(write_group_csv(&group, &dir.path().join("bad.csv"), &opts).is_err());
+        let ropts = ResultExportOptions {
+            delimiter: bad_delim,
+            ..Default::default()
+        };
+        assert!(export_result(&result, &dir.path().join("out"), &ropts).is_err());
+        assert!(export_result_zip_bytes(&result, &ropts).is_err());
+    }
+
+    // Degenerate stems fall back cleanly to "output" (or fallback stem for whitespace-only).
+    for (raw_stem, expected) in [
+        ("..", "output"),
+        (".", "output"),
+        ("...", "output"),
+        ("///", "output"),
+        ("..\\..", "output"),
+        ("   ", "fallback"),
+    ] {
+        assert_eq!(
+            safe_export_stem(Some(raw_stem), Path::new("fallback.pdf")),
+            expected,
+            "raw_stem={raw_stem:?}"
+        );
+    }
+    assert_eq!(safe_export_stem(None, Path::new("...")), "output");
+
+    // Multi-byte UTF-8 stems are capped cleanly at <= 150 bytes without corrupting code points.
+    let long_stems = [
+        "a".repeat(300),
+        "א".repeat(200),
+        "日".repeat(100),
+        format!("a{}", "日".repeat(100)),
+        "𐌀".repeat(80),
+    ];
+    for (idx, long_stem) in long_stems.iter().enumerate() {
+        let safe = safe_export_stem(Some(long_stem), Path::new("doc.pdf"));
+        assert!(!safe.is_empty() && safe.len() <= 150);
+        let ropts = ResultExportOptions {
+            stem_override: Some(long_stem.clone()),
+            ..Default::default()
+        };
+        let exported = export_result(&result, &dir.path().join(format!("utf8_{idx}")), &ropts)?;
+        for csv_path in &exported.csv_files {
+            assert!(csv_path.file_name().unwrap().to_str().unwrap().len() <= 255);
+            assert!(csv_path.is_file());
+        }
+        let mp = exported.manifest_path.as_ref().unwrap();
+        assert!(mp.file_name().unwrap().to_str().unwrap().len() <= 255);
+        assert!(mp.is_file());
+    }
+    Ok(())
+}
+
+#[test]
+fn formula_guard_blocks_unicode_whitespace_controls_and_bom() {
+    let bypass_payloads = [
+        "\u{00a0}=1+1",
+        " \u{00a0}=1+1",
+        "\u{202f}=cmd|a!b",
+        "\u{2009}+1+1",
+        "\u{3000}@SUM(A1)",
+        "\x0b=1+1",
+        "\x0c=1+1",
+        "\u{feff}=1+1",
+        "\u{feff} \u{00a0}=1+1",
+        " \u{feff} =HYPERLINK()",
+    ];
+    for payload in bypass_payloads {
+        let expected = format!("'{payload}");
+        assert_eq!(
+            sanitize_csv_cell(payload, FormulaGuardMode::Strict),
+            expected
+        );
+        assert_eq!(
+            sanitize_csv_cell(payload, FormulaGuardMode::NonNumeric),
+            expected
+        );
+    }
+
+    // NonNumeric exemption applies strictly to ASCII leading '+', '-', or ' ' signed numbers.
+    let non_ascii_signed = [
+        "\u{00a0}-123.45",
+        " \u{00a0}-123.45",
+        "\u{202f}+42%",
+        "\u{feff}-123.45",
+        "\x0b-42",
+        "\x0c+10",
+        " \t-42",
+        "\n-42",
+        "\x1c=CMD()",
+        "\x1f-42",
+    ];
+    for payload in non_ascii_signed {
+        let expected = format!("'{payload}");
+        assert_eq!(
+            sanitize_csv_cell(payload, FormulaGuardMode::NonNumeric),
+            expected
+        );
+        assert_eq!(
+            sanitize_csv_cell(payload, FormulaGuardMode::Strict),
+            expected
+        );
+    }
+
+    assert_eq!(
+        sanitize_csv_cell("-123.45", FormulaGuardMode::NonNumeric),
+        "-123.45"
+    );
+    assert_eq!(
+        sanitize_csv_cell("  -123.45", FormulaGuardMode::NonNumeric),
+        "  -123.45"
+    );
+    assert_eq!(
+        sanitize_csv_cell("+42%", FormulaGuardMode::NonNumeric),
+        "+42%"
+    );
+    assert_eq!(
+        sanitize_csv_cell("\u{00a0}hello", FormulaGuardMode::Strict),
+        "\u{00a0}hello"
+    );
+    assert_eq!(
+        sanitize_csv_cell("\u{feff}hello", FormulaGuardMode::Strict),
+        "\u{feff}hello"
+    );
+}
+
+#[test]
+fn export_sanitizes_group_slug_prevents_traversal_and_zip_slip() -> Result<()> {
+    use pdf_table_extractor::exporter::safe_export_stem;
+
+    let dir = tempfile::tempdir()?;
+    let schema = TableSchema {
+        has_header: true,
+        headers: vec!["A".into(), "B".into()],
+        normalized_headers: vec!["a".into(), "b".into()],
+        num_columns: 2,
+        column_types: vec![ColumnType::Text, ColumnType::Text],
+        column_x_spans: None,
+        title: None,
+    };
+    let mut g1 = TableGroup::new(1, "/../../escaped", schema.clone());
+    g1.rows = vec![vec!["1".into(), "2".into()]];
+    let mut g2 = TableGroup::new(2, "..\\..\\escaped", schema.clone());
+    g2.rows = vec![vec!["3".into(), "4".into()]];
+    let mut g3 = TableGroup::new(3, "..", schema);
+    g3.rows = vec![vec!["5".into(), "6".into()]];
+
+    let result = ExtractionResult {
+        source_pdf: dir.path().join("doc.pdf"),
+        backend: "opencv".to_owned(),
+        resolved_device: DeviceMode::Cpu,
+        execution_provider: "CPUExecutionProvider".to_owned(),
+        total_pages: 1,
+        processed_pages: vec![1],
+        groups: vec![g1, g2, g3],
+        ..Default::default()
+    };
+
+    assert_eq!(
+        safe_export_stem(Some("..\\..\\evil.onnx"), Path::new("doc.pdf")),
+        "evil.onnx"
+    );
+
+    let out_dir = dir.path().join("nested").join("out");
+    let ropts = ResultExportOptions {
+        stem_override: Some("..\\..\\doc".to_owned()),
+        ..Default::default()
+    };
+    let exported = export_result(&result, &out_dir, &ropts)?;
+    let canon_out = out_dir.canonicalize()?;
+    assert_eq!(exported.csv_files.len(), 3);
+    let unique_lower: BTreeSet<String> = exported
+        .csv_files
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().to_lowercase())
+        .collect();
+    assert_eq!(unique_lower.len(), 3);
+    for csv_path in &exported.csv_files {
+        assert!(csv_path.canonicalize()?.starts_with(&canon_out));
+        assert_eq!(csv_path.parent(), Some(out_dir.as_path()));
+        assert!(csv_path.is_file());
+    }
+    assert!(!dir.path().join("escaped.csv").exists());
+    assert!(!dir.path().join("nested").join("escaped.csv").exists());
+
+    // ZIP entries must all be flat leaf names with no path separators or '..' components.
+    let zip_bytes = export_result_zip_bytes(&result, &ropts)?;
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
+    assert_eq!(archive.len(), 4);
+    let mut names = BTreeSet::new();
+    for i in 0..archive.len() {
+        let name = archive.by_index(i).unwrap().name().unwrap().into_owned();
+        assert!(!name.contains('/'), "zip member had '/': {name}");
+        assert!(!name.contains('\\'), "zip member had '\\': {name}");
+        assert!(!name.contains(".."), "zip member had '..': {name}");
+        names.insert(name);
+    }
+    assert_eq!(names.len(), 4);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn writers_refuse_symlink_targets() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    use image::{Rgb, RgbImage};
+    use pdf_table_extractor::debug_viz::save_debug_overlays;
+    use pdf_table_extractor::models::DebugImageFormat;
+
+    let dir = tempfile::tempdir()?;
+    let victim = dir.path().join("victim.txt");
+    fs::write(&victim, "DO_NOT_OVERWRITE")?;
+
+    let group = sample_group(true, None);
+    let mut group_named = group.clone();
+    group_named.slug = "table_01".to_owned();
+    let result = ExtractionResult {
+        source_pdf: dir.path().join("doc.pdf"),
+        backend: "opencv".to_owned(),
+        resolved_device: DeviceMode::Cpu,
+        execution_provider: "CPUExecutionProvider".to_owned(),
+        total_pages: 1,
+        processed_pages: vec![1],
+        groups: vec![group_named.clone()],
+        ..Default::default()
+    };
+
+    // 1. Direct CSV symlink target
+    let csv_link = dir.path().join("evil.csv");
+    symlink(&victim, &csv_link)?;
+    let err = write_group_csv(&group_named, &csv_link, &CsvExportOptions::default()).unwrap_err();
+    assert!(matches!(err, PdfToCsvError::Security(_)), "err={err}");
+    assert_eq!(fs::read_to_string(&victim)?, "DO_NOT_OVERWRITE");
+
+    // 2. Pre-planted CSV symlink inside output_dir
+    let out_csv_dir = dir.path().join("out_csv");
+    fs::create_dir_all(&out_csv_dir)?;
+    symlink(&victim, out_csv_dir.join("doc_table_01.csv"))?;
+    let err = export_result(&result, &out_csv_dir, &ResultExportOptions::default()).unwrap_err();
+    assert!(matches!(err, PdfToCsvError::Security(_)), "err={err}");
+    assert_eq!(fs::read_to_string(&victim)?, "DO_NOT_OVERWRITE");
+
+    // 3. Pre-planted manifest symlink inside output_dir
+    let out_man_dir = dir.path().join("out_man");
+    fs::create_dir_all(&out_man_dir)?;
+    symlink(&victim, out_man_dir.join("doc_manifest.json"))?;
+    let err = export_result(&result, &out_man_dir, &ResultExportOptions::default()).unwrap_err();
+    assert!(matches!(err, PdfToCsvError::Security(_)), "err={err}");
+    assert_eq!(fs::read_to_string(&victim)?, "DO_NOT_OVERWRITE");
+
+    // 4. Symlink ZIP target
+    let zip_link = dir.path().join("evil.zip");
+    symlink(&victim, &zip_link)?;
+    let err = export_result_zip(&result, &zip_link, &ResultExportOptions::default()).unwrap_err();
+    assert!(matches!(err, PdfToCsvError::Security(_)), "err={err}");
+    assert_eq!(fs::read_to_string(&victim)?, "DO_NOT_OVERWRITE");
+
+    // 5. Symlink debug overlay target (save_debug_overlays)
+    let dbg_dir = dir.path().join("debug");
+    fs::create_dir_all(&dbg_dir)?;
+    symlink(&victim, dbg_dir.join("doc_page_001_img_0.png"))?;
+    let page_img = RgbImage::from_pixel(64, 64, Rgb([255, 255, 255]));
+    let err = save_debug_overlays(
+        &[(1, page_img)],
+        &result,
+        &dbg_dir,
+        DebugImageFormat::Png,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(err, PdfToCsvError::Security(_)), "err={err}");
+    assert_eq!(fs::read_to_string(&victim)?, "DO_NOT_OVERWRITE");
+    Ok(())
+}

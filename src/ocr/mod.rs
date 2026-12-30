@@ -18,7 +18,7 @@ use crate::cv_ops::{rotate_rgb_90_ccw, warp_perspective_rgb_open};
 use crate::error::{CancelCheck, PdfToCsvError, Result, check_cancelled};
 use crate::hardware::{ResolvedAccelerator, detect_available_cpus};
 use crate::languages::{
-    CH_PPOCR_MOBILE_V2_CLS, RecPadMode, ResolvedOcrLanguage,
+    AUTO_PROBE_CORE_SCRIPTS, CH_PPOCR_MOBILE_V2_CLS, RecPadMode, ResolvedOcrLanguage,
     canonical_detected_lang_code_with_hint, count_script_chars_for, detect_non_v6_script_from_text,
     ensure_external_builtin_model, ensure_pinned_model_file,
     list_installed_auto_probe_candidates_partitioned, resolve_ocr_language_by_name,
@@ -39,7 +39,7 @@ const PARALLEL_WARP_THRESHOLD: usize = 8;
 
 const MAX_CACHED_DET_MODELS: usize = 2;
 const MAX_CACHED_CLS_MODELS: usize = 2;
-const MAX_CACHED_REC_MODELS: usize = 8;
+const MAX_CACHED_REC_MODELS: usize = 12;
 const MAX_CACHED_ENGINES: usize = 8;
 
 // Auto script-detection thresholds calibrated across EN/DE/JA/RU/AR/HE/KO/HI/TH/EL.
@@ -52,17 +52,135 @@ const AUTO_FAST_PATH_MIN_CONF: f32 = 0.88;
 const AUTO_NUMERIC_PAGE_MIN_CONF: f32 = 0.90;
 const AUTO_SHORT_CIRCUIT_CONF: f32 = 0.90;
 const AUTO_SHORT_CIRCUIT_MARGIN: f32 = 0.08;
-const AUTO_HE_SHORT_CIRCUIT_CONF: f32 = 0.80;
-const AUTO_HE_SHORT_CIRCUIT_CHARS: usize = 15;
-const AUTO_HE_SHORT_CIRCUIT_MARGIN: f32 = 0.30;
+const AUTO_CORE_SHORT_CIRCUIT_CONF: f32 = 0.80;
+const AUTO_CORE_SHORT_CIRCUIT_CHARS: usize = 15;
+const AUTO_CORE_SHORT_CIRCUIT_MARGIN: f32 = 0.30;
+const AUTO_CORE_SKIP_EXTRA_MIN_CHARS: usize = 10;
+const AUTO_CORE_SKIP_EXTRA_MIN_MARGIN: f32 = 0.20;
 const AUTO_WINNER_MIN_CONF: f32 = 0.72;
 const AUTO_WINNER_MIN_MARGIN: f32 = 0.06;
+const AUTO_DEGRADED_WINNER_MIN_CONF: f32 = 0.64;
+const AUTO_DEGRADED_WINNER_MIN_CHARS: usize = 12;
+const AUTO_DEGRADED_WINNER_MIN_MARGIN: f32 = 0.22;
 const AUTO_CAND_LOW_V6_MIN_MEDIAN: f32 = 0.55;
 const AUTO_FALLBACK_LOCK_MIN_CONF: f32 = 0.78;
 const AUTO_FALLBACK_LOCK_MAX_LOW_RATIO: f32 = 0.40;
 const AUTO_MAX_DEFERRED_PROBE_PAGES: usize = 3;
 const AUTO_MIN_NATIVE_CHARS: usize = 4;
 const AUTO_MIN_NATIVE_RATIO: f32 = 0.35;
+
+pub(crate) const ORIENT_HIGH_CONF_SHORTCIRCUIT: f32 = 0.82;
+pub(crate) const ORIENT_180_MIN_SCORE: f32 = 0.75;
+pub(crate) const ORIENT_180_MIN_MARGIN: f32 = 0.10;
+pub(crate) const ORIENT_SIDEWAYS_MIN_SCORE: f32 = 0.45;
+pub(crate) const ORIENT_CORE_SHORTCIRCUIT_CONF: f32 = 0.78;
+pub(crate) const ORIENT_CORE_SHORTCIRCUIT_CHARS: usize = 10;
+pub(crate) const ORIENT_CORE_SHORTCIRCUIT_MARGIN: f32 = 0.18;
+pub(crate) const ORIENT_SKIP_EXTRA_CONF: f32 = 0.70;
+pub(crate) const ORIENT_SKIP_EXTRA_MARGIN: f32 = 0.15;
+
+/// Coverage-penalized length-weighted mean OCR confidence.
+///
+/// Multi-character words outweigh single-char noise, and empty/unreadable crops apply a
+/// scale-invariant penalty weight (`0.5 * mean_word_weight` per missing crop) so 2 symmetric
+/// numeric tokens on an inverted page cannot outscore 12 readable upright crops.
+pub(crate) fn weighted_rec_score(lines: &[OcrRecLine], expected_count: Option<usize>) -> f32 {
+    let mut w_sum = 0.0_f64;
+    let mut t_sum = 0.0_f64;
+    let mut total = 0usize;
+    let mut non_empty = 0usize;
+    for line in lines {
+        total += 1;
+        let trimmed = line.text.trim();
+        if trimmed.is_empty() || !line.confidence.is_finite() {
+            continue;
+        }
+        let w = (trimmed.chars().count().min(12)) as f64;
+        w_sum += w;
+        t_sum += w * f64::from(line.confidence);
+        non_empty += 1;
+    }
+    let denom = expected_count.map_or(total, |e| total.max(e));
+    if w_sum <= 0.0 || non_empty == 0 || denom == 0 {
+        return 0.0;
+    }
+    let empty_count = denom.saturating_sub(non_empty);
+    let coverage = (non_empty as f64) / ((non_empty as f64) + 0.5 * (empty_count as f64));
+    ((t_sum / w_sum) * coverage) as f32
+}
+
+pub(crate) fn is_core_probe_script(code: &str) -> bool {
+    AUTO_PROBE_CORE_SCRIPTS.contains(&code)
+}
+
+/// Promote `script` to `core_cands[0]` if it is present in either candidate list.
+pub(crate) fn prioritize_probe_script(
+    core_cands: &mut Vec<String>,
+    extra_cands: &mut Vec<String>,
+    script: Option<&str>,
+) {
+    let Some(script) = script.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if let Some(pos) = core_cands.iter().position(|c| c == script) {
+        let item = core_cands.remove(pos);
+        core_cands.insert(0, item);
+    } else if let Some(pos) = extra_cands.iter().position(|c| c == script) {
+        let item = extra_cands.remove(pos);
+        core_cands.insert(0, item);
+    }
+}
+
+/// Evaluate whether recognized candidate `lines` satisfy native-script probe thresholds.
+///
+/// Returns `Some((median_native_conf, native_chars, native_indices))` when `lines` contain at
+/// least `AUTO_MIN_NATIVE_CHARS` characters of `cand_code`, `>= AUTO_MIN_NATIVE_RATIO` native
+/// alpha ratio, and enough native-bearing crops (`>= 2` when `crop_count >= 4`, else `>= 1`).
+pub(crate) fn evaluate_candidate_native_lines(
+    lines: &[OcrRecLine],
+    cand_code: &str,
+    crop_count: usize,
+) -> Option<(f32, usize, Vec<usize>)> {
+    if lines.is_empty() {
+        return None;
+    }
+    let native_chars: usize = lines
+        .iter()
+        .map(|l| count_script_chars_for(&l.text, cand_code))
+        .sum();
+    let total_alpha: usize = lines
+        .iter()
+        .map(|l| l.text.chars().filter(|c| c.is_alphabetic()).count())
+        .sum();
+    if native_chars < AUTO_MIN_NATIVE_CHARS || total_alpha == 0 {
+        return None;
+    }
+    if (native_chars as f32 / total_alpha as f32) < AUTO_MIN_NATIVE_RATIO {
+        return None;
+    }
+
+    let mut native_scores = Vec::new();
+    let mut native_indices = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if line.confidence.is_finite() && count_script_chars_for(&line.text, cand_code) >= 2 {
+            native_scores.push(line.confidence);
+            native_indices.push(idx);
+        }
+    }
+    let min_native_crops = if crop_count >= 4 { 2 } else { 1 };
+    if native_scores.len() < min_native_crops {
+        return None;
+    }
+    Some((median_f32(&native_scores), native_chars, native_indices))
+}
+
+/// Interleaved 180° orientation check inputs and outputs passed into auto-language probing.
+pub(crate) struct Orientation180Probe<'a> {
+    pub raw_h_crops: &'a [RgbImage],
+    pub crops_180: &'a [RgbImage],
+    pub rotate_cw: &'a mut Option<i32>,
+    pub checked_180: &'a mut bool,
+}
 
 /// Return `true` when a language spec string (including multi-lang `+` / `,` specs) targets Ukrainian or Belarusian.
 pub fn is_uk_be_lang_spec(spec: &str) -> bool {
@@ -1141,6 +1259,7 @@ struct AutoLangInner {
     locked: bool,
     uncertain: bool,
     failed_probe_pages: usize,
+    probe_hint_script: Option<String>,
 }
 
 /// Document-level state tracking dynamically detected OCR script under `--lang auto`.
@@ -1150,6 +1269,7 @@ struct AutoLangInner {
 pub struct AutoLangState {
     inner: Mutex<AutoLangInner>,
     probe_mutex: Mutex<()>,
+    parent: Option<Arc<AutoLangState>>,
 }
 
 impl Default for AutoLangState {
@@ -1166,6 +1286,7 @@ impl std::fmt::Debug for AutoLangState {
             .field("locked", &guard.locked)
             .field("uncertain", &guard.uncertain)
             .field("failed_probe_pages", &guard.failed_probe_pages)
+            .field("probe_hint_script", &guard.probe_hint_script)
             .finish()
     }
 }
@@ -1346,39 +1467,170 @@ impl AutoProbeOps for RealAutoProbeOps<'_> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NativeTextHintAction {
+    None,
+    HardLock {
+        script: String,
+        cleaned_text: String,
+    },
+    PrioritizeOnly {
+        script: String,
+    },
+}
+
+fn classify_native_text_hint(
+    native_hint: Option<&str>,
+    installed_set: &HashSet<String>,
+) -> NativeTextHintAction {
+    let Some(native_hint) = native_hint else {
+        return NativeTextHintAction::None;
+    };
+    let cleaned_native = native_hint.replace('\u{feff}', "");
+    if cleaned_native.trim().is_empty() {
+        return NativeTextHintAction::None;
+    }
+    let Some(hinted_script) = detect_non_v6_script_from_text(&cleaned_native) else {
+        return NativeTextHintAction::None;
+    };
+    if !installed_set.contains(hinted_script) {
+        return NativeTextHintAction::None;
+    }
+    let native_chars = count_script_chars_for(&cleaned_native, hinted_script);
+    let total_alpha = cleaned_native.chars().filter(|c| c.is_alphabetic()).count();
+    if native_chars >= AUTO_MIN_NATIVE_CHARS
+        && total_alpha > 0
+        && (native_chars as f32 / total_alpha as f32) >= AUTO_MIN_NATIVE_RATIO
+    {
+        NativeTextHintAction::HardLock {
+            script: hinted_script.to_owned(),
+            cleaned_text: cleaned_native,
+        }
+    } else {
+        NativeTextHintAction::PrioritizeOnly {
+            script: hinted_script.to_owned(),
+        }
+    }
+}
+
 impl AutoLangState {
     /// Create a fresh unlocked [`AutoLangState`].
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(AutoLangInner::default()),
             probe_mutex: Mutex::new(()),
+            parent: None,
         }
     }
 
-    pub(crate) fn new_with_probe_state(failed_probe_pages: usize, uncertain: bool) -> Self {
+    pub(crate) fn new_with_probe_state(
+        failed_probe_pages: usize,
+        uncertain: bool,
+        probe_hint_script: Option<String>,
+    ) -> Self {
         Self {
             inner: Mutex::new(AutoLangInner {
                 failed_probe_pages,
                 uncertain,
+                probe_hint_script,
                 ..AutoLangInner::default()
             }),
             probe_mutex: Mutex::new(()),
+            parent: None,
+        }
+    }
+
+    fn root(&self) -> &Self {
+        self.parent.as_deref().unwrap_or(self)
+    }
+
+    /// Return any orientation-discovered script ordering hint from `self` or its root.
+    pub(crate) fn probe_hint_script(&self) -> Option<String> {
+        {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref hint) = guard.probe_hint_script {
+                return Some(hint.clone());
+            }
+        }
+        self.parent.as_ref().and_then(|parent| {
+            parent
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .probe_hint_script
+                .clone()
+        })
+    }
+
+    /// Remember a non-v6 script that won orientation or language probing so subsequent passes try it first.
+    pub(crate) fn record_probe_hint_script(&self, script: Option<&str>) {
+        let Some(script) = script.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.probe_hint_script = Some(script.to_owned());
+        }
+        if let Some(ref parent) = self.parent {
+            let mut guard = parent.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.probe_hint_script = Some(script.to_owned());
+        }
+    }
+
+    /// If `self` is a tentative clone whose root became locked by another worker, adopt the root's lock.
+    pub(crate) fn sync_from_parent_if_locked(&self) {
+        let Some(ref parent) = self.parent else {
+            return;
+        };
+        let parent_snap = {
+            let guard = parent.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.locked {
+                return;
+            }
+            guard.clone()
+        };
+        let mut self_inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self_inner.resolved = parent_snap.resolved;
+        self_inner.detected_code = parent_snap.detected_code;
+        self_inner.locked = true;
+        self_inner.uncertain = parent_snap.uncertain;
+        if let Some(hint) = parent_snap.probe_hint_script {
+            self_inner.probe_hint_script = Some(hint);
         }
     }
 
     /// Clone an unlocked [`AutoLangState`] for speculative passes (e.g. `doc_ori` rotated passes).
     ///
-    /// Already-locked states are returned as a shared `Arc::clone` with zero copying.
+    /// Already-locked states return a shared `Arc::clone` of the root with zero copying.
     pub(crate) fn clone_tentative(auto: Option<&Arc<Self>>) -> Option<Arc<Self>> {
         let state = auto?;
-        let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.locked {
-            return Some(Arc::clone(state));
+        let root = state.parent.as_ref().unwrap_or(state);
+        let _probe_guard = root.probe_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let (root_locked, root_hint) = {
+            let guard = root.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.locked, guard.probe_hint_script.clone())
+        };
+        if root_locked {
+            return Some(Arc::clone(root));
         }
-        Some(Arc::new(Self::new_with_probe_state(
-            guard.failed_probe_pages,
-            guard.uncertain,
-        )))
+        let (failed_probe_pages, uncertain, state_hint) = {
+            let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.failed_probe_pages,
+                guard.uncertain,
+                guard.probe_hint_script.clone(),
+            )
+        };
+        Some(Arc::new(Self {
+            inner: Mutex::new(AutoLangInner {
+                failed_probe_pages,
+                uncertain,
+                probe_hint_script: root_hint.or(state_hint),
+                ..AutoLangInner::default()
+            }),
+            probe_mutex: Mutex::new(()),
+            parent: Some(Arc::clone(root)),
+        }))
     }
 
     /// Commit a speculative [`AutoLangState`] back to `target` unless `target` is already locked.
@@ -1394,9 +1646,18 @@ impl AutoLangState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        // Serialize with active probes (`probe_mutex -> inner`) under AutoLangState.
-        let _probe_guard = target.probe_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        // Serialize with active probes (`root.probe_mutex -> inner`) under AutoLangState.
+        let _probe_guard = target
+            .root()
+            .probe_mutex
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut target_inner = target.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref hint) = scratch_inner.probe_hint_script
+            && target_inner.probe_hint_script.is_none()
+        {
+            target_inner.probe_hint_script = Some(hint.clone());
+        }
         if target_inner.locked {
             return;
         }
@@ -1419,6 +1680,9 @@ impl AutoLangState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        if let Some(ref hint) = probe_inner.probe_hint_script {
+            self.record_probe_hint_script(Some(hint));
+        }
         let mut self_inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if self_inner.locked {
             return;
@@ -1437,7 +1701,10 @@ impl AutoLangState {
     }
 
     pub(crate) fn lock_probe(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.probe_mutex.lock().unwrap_or_else(|e| e.into_inner())
+        self.root()
+            .probe_mutex
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn detected_code(&self) -> Option<String> {
@@ -1586,6 +1853,7 @@ impl AutoLangState {
             acc,
             options,
             Some((default_en, base_engine)),
+            None,
             cancel_check,
         )?;
         let resolved_lang = self.resolved_language();
@@ -1626,9 +1894,39 @@ impl AutoLangState {
         options: &AutoLangOptions,
         cancel_check: Option<CancelCheck<'_>>,
     ) -> Result<(String, Vec<OcrRecLine>)> {
-        self.resolve_crops_inner(crops, header_crop_indices, acc, options, None, cancel_check)
+        self.resolve_crops_inner(
+            crops,
+            header_crop_indices,
+            acc,
+            options,
+            None,
+            None,
+            cancel_check,
+        )
     }
 
+    /// Detect OCR script while interleaving 180° orientation checks when orientation is unconfirmed.
+    pub(crate) fn resolve_crops_with_orientation_cancel(
+        &self,
+        crops: &[RgbImage],
+        header_crop_indices: &[usize],
+        acc: &ResolvedAccelerator,
+        options: &AutoLangOptions,
+        orientation_180: Option<Orientation180Probe<'_>>,
+        cancel_check: Option<CancelCheck<'_>>,
+    ) -> Result<(String, Vec<OcrRecLine>)> {
+        self.resolve_crops_inner(
+            crops,
+            header_crop_indices,
+            acc,
+            options,
+            None,
+            orientation_180,
+            cancel_check,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn resolve_crops_inner(
         &self,
         crops: &[RgbImage],
@@ -1636,6 +1934,7 @@ impl AutoLangState {
         acc: &ResolvedAccelerator,
         options: &AutoLangOptions,
         preloaded_v6: Option<(ResolvedOcrLanguage, Arc<RapidOcrEngine>)>,
+        orientation_180: Option<Orientation180Probe<'_>>,
         cancel_check: Option<CancelCheck<'_>>,
     ) -> Result<(String, Vec<OcrRecLine>)> {
         check_cancelled(cancel_check)?;
@@ -1657,7 +1956,8 @@ impl AutoLangState {
             ));
         }
 
-        let _probe_guard = self.probe_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let _probe_guard = self.lock_probe();
+        self.sync_from_parent_if_locked();
         check_cancelled(cancel_check)?;
         if let Some((locked_cfg, locked_code)) = self.snapshot_locked() {
             drop(_probe_guard);
@@ -1704,33 +2004,42 @@ impl AutoLangState {
         };
         let work_crops: &[RgbImage] = oriented_storage.as_deref().unwrap_or(crops);
 
-        // Signal 0 (0 ms): Embedded PDF Unicode text on hybrid pages reveals non-v6 script directly.
-        if let Some(native_hint) = options.native_text_hint.as_deref()
-            && !native_hint.trim().is_empty()
-            && let Some(hinted_script) = detect_non_v6_script_from_text(native_hint)
-            && installed_set.contains(hinted_script)
-        {
-            check_cancelled(cancel_check)?;
-            let win_cfg = resolve_ocr_language_by_name(Some(hinted_script), lang_dir)?;
-            let detected_code =
-                canonical_detected_lang_code_with_hint(hinted_script, hint, native_hint, lang_dir);
-            let engine_opts = options.to_engine_options(Some(true));
-            let win_rec = get_shared_rec_only(&win_cfg, acc, &engine_opts)?;
-            let lines = win_rec.recognize_crops_with_cancel(
-                work_crops,
-                options.split_wh_ratio,
-                cancel_check,
-            )?;
-            {
-                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if !guard.locked {
-                    guard.resolved = Some(win_cfg);
-                    guard.detected_code = Some(detected_code.clone());
-                    guard.locked = true;
-                    guard.uncertain = false;
-                }
+        // Signal 0 (0 ms): Embedded PDF Unicode text on hybrid pages reveals dominant non-v6
+        // script directly. Require a dominant alpha ratio before hard-locking so English/Latin/CJK
+        // pages containing a few Greek SI symbols or a stray foreign name never poison the lock;
+        // low-ratio hits are kept only as a candidate-ordering hint if Case C runs.
+        let mut native_priority_script: Option<String> = None;
+        match classify_native_text_hint(options.native_text_hint.as_deref(), &installed_set) {
+            NativeTextHintAction::None => {}
+            NativeTextHintAction::PrioritizeOnly { script } => {
+                native_priority_script = Some(script);
             }
-            return Ok((detected_code, lines));
+            NativeTextHintAction::HardLock {
+                script,
+                cleaned_text,
+            } => {
+                check_cancelled(cancel_check)?;
+                let win_cfg = resolve_ocr_language_by_name(Some(&script), lang_dir)?;
+                let detected_code =
+                    canonical_detected_lang_code_with_hint(&script, hint, &cleaned_text, lang_dir);
+                let engine_opts = options.to_engine_options(Some(true));
+                let win_rec = get_shared_rec_only(&win_cfg, acc, &engine_opts)?;
+                let lines = win_rec.recognize_crops_with_cancel(
+                    work_crops,
+                    options.split_wh_ratio,
+                    cancel_check,
+                )?;
+                {
+                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if !guard.locked {
+                        guard.resolved = Some(win_cfg);
+                        guard.detected_code = Some(detected_code.clone());
+                        guard.locked = true;
+                        guard.uncertain = false;
+                    }
+                }
+                return Ok((detected_code, lines));
+            }
         }
 
         let (default_resolved, default_engine, split_v6) = match preloaded_v6 {
@@ -1762,6 +2071,8 @@ impl AutoLangState {
             hint,
             core_cands,
             extra_cands,
+            native_priority_script.as_deref(),
+            orientation_180,
             cancel_check,
             &ops,
         )
@@ -1777,6 +2088,8 @@ impl AutoLangState {
         hint: Option<&str>,
         mut core_cands: Vec<String>,
         mut extra_cands: Vec<String>,
+        native_priority_script: Option<&str>,
+        orientation_180: Option<Orientation180Probe<'_>>,
         cancel_check: Option<CancelCheck<'_>>,
         ops: &O,
     ) -> Result<(String, Vec<OcrRecLine>)> {
@@ -1792,6 +2105,12 @@ impl AutoLangState {
                 .collect();
             &probe_crops_owned
         };
+        if probe_crops.is_empty() {
+            return Ok((
+                self.detected_code().unwrap_or_else(|| "en".to_owned()),
+                Vec::new(),
+            ));
+        }
         let eff_probe_indices: Vec<usize> = if probing_all {
             (0..work_crops.len()).collect()
         } else {
@@ -1877,6 +2196,38 @@ impl AutoLangState {
             return finish_v6(false, None, false);
         }
 
+        // Case A2: Too few crops/glyph-width to reliably classify a document script (e.g. a lone
+        // cover-page logo or footer stamp on a mostly-digital hybrid PDF). Skip non-v6 probing
+        // and defer locking WITHOUT setting `uncertain = true`.
+        if probe_crops.len() <= 1 {
+            return finish_v6(false, None, false);
+        }
+        if v6_alpha_scores.len() < 2 && probe_crops.len() == 2 {
+            let low_dims: Vec<(u32, u32)> = v6_all_scores
+                .iter()
+                .zip(probe_crops.iter())
+                .filter(|&(&sc, _)| sc < AUTO_LOW_CONF_THRESHOLD)
+                .map(|(_, crop)| (crop.width(), crop.height()))
+                .collect();
+            let max_v6_all = v6_all_scores.iter().copied().fold(0.0_f32, f32::max);
+            if low_dims.len() == 1 && max_v6_all >= AUTO_NUMERIC_PAGE_MIN_CONF {
+                let (lw, lh) = low_dims[0];
+                if lw < 36 || lw < ((1.5_f32 * (lh.max(8) as f32)) as u32) {
+                    return finish_v6(false, None, false);
+                }
+            } else if !low_dims.is_empty() {
+                let est_low_chars: f32 = low_dims
+                    .iter()
+                    .map(|&(lw, lh)| lw as f32 / (lh.max(8) as f32))
+                    .sum();
+                let v6_non_ws_chars: usize =
+                    v6_lines.iter().map(|l| l.text.trim().chars().count()).sum();
+                if est_low_chars < 3.0 && v6_non_ws_chars < AUTO_MIN_NATIVE_CHARS {
+                    return finish_v6(false, None, false);
+                }
+            }
+        }
+
         // Case B: Clear PP-OCRv6 fast path -> zero extra candidate probes.
         if v6_alpha_scores.len() >= 2
             && v6_med_alpha >= AUTO_FAST_PATH_MIN_CONF
@@ -1890,9 +2241,70 @@ impl AutoLangState {
             && v6_med_alpha >= AUTO_FALLBACK_LOCK_MIN_CONF
             && v6_low_ratio < AUTO_FALLBACK_LOCK_MAX_LOW_RATIO;
 
+        let finish_v6_with_deferral = || -> Result<(String, Vec<OcrRecLine>)> {
+            // Do not permanently lock a multi-page document to PP-OCRv6 when page 1 was degraded,
+            // sparse, or mis-oriented and no script achieved credible confidence; defer up to
+            // `AUTO_MAX_DEFERRED_PROBE_PAGES` so subsequent readable pages can still detect scripts
+            // and clear `uncertain`.
+            if !v6_credible {
+                finish_v6(false, Some(true), true)
+            } else {
+                finish_v6(true, Some(false), false)
+            }
+        };
+
         // Case C: Probe locally installed non-v6 script models on crops where v6 scored lowest.
+        // When orientation is unconfirmed, check already-loaded PP-OCRv6 on 180°-rotated crops
+        // FIRST so upside-down EN/Latin/CJK scans short-circuit in 1 pass, and interleave 180°
+        // checks per candidate so upside-down non-Latin scans stop as soon as their script wins.
+        let v6_weighted_upright = weighted_rec_score(&v6_lines, Some(probe_crops.len()));
+        let v6_non_empty_upright = v6_lines
+            .iter()
+            .filter(|l| !l.text.trim().is_empty())
+            .count();
+        let mut active_180_probe = orientation_180.filter(|p| {
+            !p.crops_180.is_empty()
+                && (v6_weighted_upright < ORIENT_HIGH_CONF_SHORTCIRCUIT || v6_non_empty_upright < 3)
+        });
+
+        let mut sa_v6_on_h: Option<f32> = None;
+        let get_sa_v6_on_h = |cache: &mut Option<f32>, raw_h_crops: &[RgbImage]| -> Result<f32> {
+            if let Some(val) = *cache {
+                return Ok(val);
+            }
+            let val = if !raw_h_crops.is_empty() {
+                let h_lines = ops.recognize_v6(raw_h_crops, cancel_check)?;
+                weighted_rec_score(&h_lines, Some(raw_h_crops.len()))
+            } else {
+                v6_weighted_upright
+            };
+            *cache = Some(val);
+            Ok(val)
+        };
+
+        let mut best_180_score: f32 = 0.0;
+        let best_180_code: Option<String> = None;
+        if let Some(ref mut probe_180) = active_180_probe {
+            let v6_180_lines = ops.recognize_v6(probe_180.crops_180, cancel_check)?;
+            let sb_v6 = weighted_rec_score(&v6_180_lines, Some(probe_180.crops_180.len()));
+            best_180_score = sb_v6;
+            if sb_v6 >= ORIENT_180_MIN_SCORE {
+                let sa_h = get_sa_v6_on_h(&mut sa_v6_on_h, probe_180.raw_h_crops)?;
+                if sb_v6 > sa_h + ORIENT_180_MIN_MARGIN {
+                    *probe_180.rotate_cw = Some(180);
+                    return Ok((
+                        self.detected_code().unwrap_or_else(|| "en".to_owned()),
+                        Vec::new(),
+                    ));
+                }
+            }
+        }
+
         if core_cands.is_empty() && extra_cands.is_empty() {
-            return finish_v6(true, Some(!v6_credible), false);
+            if let Some(probe_180) = active_180_probe {
+                *probe_180.checked_180 = true;
+            }
+            return finish_v6_with_deferral();
         }
 
         let mut ranked_for_cand: Vec<usize> = (0..probe_crops.len()).collect();
@@ -1919,118 +2331,218 @@ impl AutoLangState {
             .filter_map(|(idx, &s)| (s < AUTO_LOW_CONF_THRESHOLD).then_some(idx))
             .collect();
 
+        // Promote orientation-discovered script hint first, then native-text priority script,
+        // then Greek if PP-OCRv6 already emitted >= 3 Greek characters (highest precedence last).
+        let hint_script = self.probe_hint_script();
+        prioritize_probe_script(&mut core_cands, &mut extra_cands, hint_script.as_deref());
+        prioritize_probe_script(&mut core_cands, &mut extra_cands, native_priority_script);
         if v6_greek_chars >= 3 {
-            if let Some(pos) = core_cands.iter().position(|c| c == "el") {
-                let item = core_cands.remove(pos);
-                core_cands.insert(0, item);
-            } else if let Some(pos) = extra_cands.iter().position(|c| c == "el") {
-                let item = extra_cands.remove(pos);
-                core_cands.insert(0, item);
-            }
+            prioritize_probe_script(&mut core_cands, &mut extra_cands, Some("el"));
         }
 
         type BestCandidate<W> = (f32, f32, f32, String, ProbeCandidateOutcome<W>);
-        let mut best: Option<BestCandidate<O::Winner>> = None;
+        struct ProbeLoopState<'a, W> {
+            best: Option<BestCandidate<W>>,
+            active_180_probe: Option<Orientation180Probe<'a>>,
+            sa_v6_on_h: Option<f32>,
+            best_180_score: f32,
+            best_180_code: Option<String>,
+            detected_180_early: bool,
+            best_upright_cand_weighted: f32,
+        }
+        let mut loop_state = ProbeLoopState {
+            best: None,
+            active_180_probe,
+            sa_v6_on_h,
+            best_180_score,
+            best_180_code,
+            detected_180_early: false,
+            best_upright_cand_weighted: 0.0,
+        };
         let mut short_circuited = false;
 
-        let mut evaluate_candidate = |cand_code: &str, is_core: bool| -> Result<bool> {
+        let evaluate_candidate = |cand_code: &str,
+                                  st: &mut ProbeLoopState<'_, O::Winner>|
+         -> Result<bool> {
             check_cancelled(cancel_check)?;
-            let Some(outcome) = ops.probe_candidate(&cand_probe_crops, cand_code, cancel_check)?
-            else {
-                return Ok(false);
-            };
-            let matched: Vec<f32> = outcome
-                .native_indices
-                .iter()
-                .filter_map(|&idx| v6_cand_scores.get(idx).copied())
-                .collect();
-            let cand_baseline = if matched.is_empty() {
-                v6_cand_baseline
-            } else {
-                median_f32(&matched)
-            };
-            let cand_score = outcome.score;
-            let cand_chars = outcome.native_chars;
-            let margin = cand_score - cand_baseline;
-            // Guard against sparse hallucinations on severely degraded / upside-down foreign-script
-            // pages where a candidate emits empty/low-conf noise on most low-v6 crops but lucky
-            // strokes on 2-3 crops push `median(native_scores)` past `AUTO_WINNER_MIN_CONF`.
-            let low_v6_cand_credible = if low_v6_indices.len() >= 4 {
-                let low_v6_cand_scores: Vec<f32> = low_v6_indices
+            let is_core_script = is_core_probe_script(cand_code);
+            let maybe_outcome = ops.probe_candidate(&cand_probe_crops, cand_code, cancel_check)?;
+            let mut qualifies = false;
+
+            if let Some(outcome) = maybe_outcome {
+                if st.active_180_probe.is_some() {
+                    let sa_cand = weighted_rec_score(&outcome.lines, Some(cand_probe_crops.len()));
+                    if sa_cand > st.best_upright_cand_weighted {
+                        st.best_upright_cand_weighted = sa_cand;
+                    }
+                }
+                let matched: Vec<f32> = outcome
+                    .native_indices
                     .iter()
-                    .filter_map(|&idx| outcome.lines.get(idx))
-                    .map(|line| {
-                        if !line.text.trim().is_empty() && line.confidence.is_finite() {
-                            line.confidence
-                        } else {
-                            0.0
-                        }
-                    })
+                    .filter_map(|&idx| v6_cand_scores.get(idx).copied())
                     .collect();
-                low_v6_cand_scores.len() < 4
-                    || median_f32(&low_v6_cand_scores) >= AUTO_CAND_LOW_V6_MIN_MEDIAN
-            } else {
-                true
-            };
-            let qualifies = low_v6_cand_credible
-                && cand_chars >= AUTO_MIN_NATIVE_CHARS
-                && cand_score >= AUTO_WINNER_MIN_CONF
-                && margin >= AUTO_WINNER_MIN_MARGIN;
-            if qualifies {
-                let better = best.as_ref().is_none_or(|cur| {
-                    (cand_score, margin)
-                        .partial_cmp(&(cur.0, cur.1))
-                        .is_some_and(|o| o.is_gt())
-                });
-                if better {
-                    best = Some((
-                        cand_score,
-                        margin,
-                        cand_baseline,
-                        cand_code.to_owned(),
-                        outcome,
-                    ));
+                let cand_baseline = if matched.is_empty() {
+                    v6_cand_baseline
+                } else {
+                    median_f32(&matched)
+                };
+                let cand_score = outcome.score;
+                let cand_chars = outcome.native_chars;
+                let margin = cand_score - cand_baseline;
+                // Guard against sparse hallucinations on severely degraded / upside-down foreign-script
+                // pages where a candidate emits empty/low-conf noise on most low-v6 crops but lucky
+                // strokes on 2-3 crops push `median(native_scores)` past `AUTO_WINNER_MIN_CONF`.
+                let low_v6_cand_credible = if low_v6_indices.len() >= 4 {
+                    let low_v6_cand_scores: Vec<f32> = low_v6_indices
+                        .iter()
+                        .filter_map(|&idx| outcome.lines.get(idx))
+                        .map(|line| {
+                            if !line.text.trim().is_empty() && line.confidence.is_finite() {
+                                line.confidence
+                            } else {
+                                0.0
+                            }
+                        })
+                        .collect();
+                    low_v6_cand_scores.len() < 4
+                        || median_f32(&low_v6_cand_scores) >= AUTO_CAND_LOW_V6_MIN_MEDIAN
+                } else {
+                    true
+                };
+                let clean_qualifies = cand_chars >= AUTO_MIN_NATIVE_CHARS
+                    && cand_score >= AUTO_WINNER_MIN_CONF
+                    && margin >= AUTO_WINNER_MIN_MARGIN;
+                let degraded_qualifies = cand_chars >= AUTO_DEGRADED_WINNER_MIN_CHARS
+                    && cand_score >= AUTO_DEGRADED_WINNER_MIN_CONF
+                    && margin >= AUTO_DEGRADED_WINNER_MIN_MARGIN;
+                qualifies = low_v6_cand_credible && (clean_qualifies || degraded_qualifies);
+                if qualifies {
+                    let better = st.best.as_ref().is_none_or(|cur| {
+                        (cand_score, margin)
+                            .partial_cmp(&(cur.0, cur.1))
+                            .is_some_and(|o| o.is_gt())
+                    });
+                    if better {
+                        st.best = Some((
+                            cand_score,
+                            margin,
+                            cand_baseline,
+                            cand_code.to_owned(),
+                            outcome,
+                        ));
+                    }
+                }
+
+                if qualifies
+                    && cand_score >= AUTO_SHORT_CIRCUIT_CONF
+                    && cand_chars >= 6
+                    && margin >= AUTO_SHORT_CIRCUIT_MARGIN
+                {
+                    return Ok(true);
+                }
+                // Disjoint core scripts (cyrillic/ar/ko/hi/th/el/he) with strong native char count
+                // and wide margin over v6 can short-circuit immediately without probing remaining
+                // scripts; NEVER apply `< 0.90` short-circuit to extra scripts (even when promoted
+                // into `core_cands[0]` via hint — preserves Telugu vs Kannada disambiguation).
+                if qualifies
+                    && is_core_script
+                    && cand_score >= AUTO_CORE_SHORT_CIRCUIT_CONF
+                    && cand_chars >= AUTO_CORE_SHORT_CIRCUIT_CHARS
+                    && margin >= AUTO_CORE_SHORT_CIRCUIT_MARGIN
+                {
+                    return Ok(true);
                 }
             }
 
-            if qualifies
-                && cand_score >= AUTO_SHORT_CIRCUIT_CONF
-                && cand_chars >= 6
-                && margin >= AUTO_SHORT_CIRCUIT_MARGIN
+            // If orientation is unconfirmed and no upright script has qualified yet, immediately
+            // test the same already-cached `cand_code` model on 180°-rotated horizontal crops so
+            // upside-down non-Latin scans trigger 180° rotation without probing all remaining packs.
+            if !qualifies
+                && st.best.is_none()
+                && let Some(ref mut probe_180) = st.active_180_probe
+                && let Some(out_180) =
+                    ops.probe_candidate(probe_180.crops_180, cand_code, cancel_check)?
             {
-                return Ok(true);
-            }
-            if qualifies
-                && is_core
-                && cand_code == "he"
-                && cand_score >= AUTO_HE_SHORT_CIRCUIT_CONF
-                && cand_chars >= AUTO_HE_SHORT_CIRCUIT_CHARS
-                && margin >= AUTO_HE_SHORT_CIRCUIT_MARGIN
-            {
-                return Ok(true);
+                let wb_180 = weighted_rec_score(&out_180.lines, Some(probe_180.crops_180.len()));
+                if wb_180 > st.best_180_score {
+                    st.best_180_score = wb_180;
+                    st.best_180_code = Some(cand_code.to_owned());
+                }
+                let strong_180 = wb_180 >= 0.88
+                    || (is_core_script
+                        && wb_180 >= ORIENT_CORE_SHORTCIRCUIT_CONF
+                        && out_180.native_chars >= ORIENT_CORE_SHORTCIRCUIT_CHARS);
+                if strong_180 && wb_180 >= ORIENT_180_MIN_SCORE {
+                    let sa_h = get_sa_v6_on_h(&mut st.sa_v6_on_h, probe_180.raw_h_crops)?;
+                    let sa_base = sa_h.max(st.best_upright_cand_weighted);
+                    if wb_180 > sa_base + ORIENT_180_MIN_MARGIN {
+                        *probe_180.rotate_cw = Some(180);
+                        self.record_probe_hint_script(Some(cand_code));
+                        st.detected_180_early = true;
+                        return Ok(true);
+                    }
+                }
             }
             Ok(false)
         };
 
         for cand_code in &core_cands {
-            if evaluate_candidate(cand_code, true)? {
+            if evaluate_candidate(cand_code, &mut loop_state)? {
                 short_circuited = true;
                 break;
             }
         }
-        if !short_circuited {
+        if loop_state.detected_180_early {
+            return Ok((
+                self.detected_code().unwrap_or_else(|| "en".to_owned()),
+                Vec::new(),
+            ));
+        }
+
+        let core_clearly_won =
+            loop_state
+                .best
+                .as_ref()
+                .is_some_and(|(score, margin, _, code, outcome)| {
+                    is_core_probe_script(code)
+                        && *score >= AUTO_WINNER_MIN_CONF
+                        && outcome.native_chars >= AUTO_CORE_SKIP_EXTRA_MIN_CHARS
+                        && *margin >= AUTO_CORE_SKIP_EXTRA_MIN_MARGIN
+                });
+        if !short_circuited && !core_clearly_won {
             for cand_code in &extra_cands {
-                if evaluate_candidate(cand_code, false)? {
+                if evaluate_candidate(cand_code, &mut loop_state)? {
                     break;
                 }
             }
         }
+        if loop_state.detected_180_early {
+            return Ok((
+                self.detected_code().unwrap_or_else(|| "en".to_owned()),
+                Vec::new(),
+            ));
+        }
 
-        if let Some((best_score, _margin, best_baseline, best_code, outcome)) = best
-            && outcome.native_chars >= AUTO_MIN_NATIVE_CHARS
-            && best_score >= AUTO_WINNER_MIN_CONF
-            && best_score >= best_baseline + AUTO_WINNER_MIN_MARGIN
+        if loop_state.best.is_none()
+            && let Some(probe_180) = loop_state.active_180_probe
         {
+            if loop_state.best_180_score >= ORIENT_180_MIN_SCORE {
+                let sa_post_base =
+                    get_sa_v6_on_h(&mut loop_state.sa_v6_on_h, probe_180.raw_h_crops)?
+                        .max(loop_state.best_upright_cand_weighted);
+                if loop_state.best_180_score > sa_post_base + ORIENT_180_MIN_MARGIN {
+                    *probe_180.rotate_cw = Some(180);
+                    self.record_probe_hint_script(loop_state.best_180_code.as_deref());
+                    return Ok((
+                        self.detected_code().unwrap_or_else(|| "en".to_owned()),
+                        Vec::new(),
+                    ));
+                }
+            }
+            *probe_180.checked_180 = true;
+        }
+
+        if let Some((_best_score, _margin, _best_baseline, best_code, outcome)) = loop_state.best {
             let detected_code = canonical_detected_lang_code_with_hint(
                 &best_code,
                 hint,
@@ -2051,13 +2563,11 @@ impl AutoLangState {
                     guard.uncertain = false;
                 }
             }
+            self.record_probe_hint_script(Some(&best_code));
             return Ok((detected_code, lines));
         }
 
-        if !v6_credible {
-            return finish_v6(false, Some(true), true);
-        }
-        finish_v6(true, Some(false), false)
+        finish_v6_with_deferral()
     }
 
     fn probe_candidate_rec(
@@ -2102,37 +2612,11 @@ impl AutoLangState {
             }
             Err(_) => return Ok(None),
         };
-        if lines.is_empty() {
+        let Some((score, native_chars, native_indices)) =
+            evaluate_candidate_native_lines(&lines, cand_code, probe_crops.len())
+        else {
             return Ok(None);
-        }
-
-        let native_chars: usize = lines
-            .iter()
-            .map(|l| count_script_chars_for(&l.text, cand_code))
-            .sum();
-        let total_alpha: usize = lines
-            .iter()
-            .map(|l| l.text.chars().filter(|c| c.is_alphabetic()).count())
-            .sum();
-        if native_chars < AUTO_MIN_NATIVE_CHARS || total_alpha == 0 {
-            return Ok(None);
-        }
-        if (native_chars as f32 / total_alpha as f32) < AUTO_MIN_NATIVE_RATIO {
-            return Ok(None);
-        }
-
-        let mut native_scores = Vec::new();
-        let mut native_indices = Vec::new();
-        for (idx, line) in lines.iter().enumerate() {
-            if line.confidence.is_finite() && count_script_chars_for(&line.text, cand_code) >= 2 {
-                native_scores.push(line.confidence);
-                native_indices.push(idx);
-            }
-        }
-        let min_native_crops = if probe_crops.len() >= 4 { 2 } else { 1 };
-        if native_scores.len() < min_native_crops {
-            return Ok(None);
-        }
+        };
 
         let sample_text = lines
             .iter()
@@ -2140,7 +2624,7 @@ impl AutoLangState {
             .collect::<Vec<_>>()
             .join(" ");
         Ok(Some(ProbeCandidateOutcome {
-            score: median_f32(&native_scores),
+            score,
             native_chars,
             cfg: cand_cfg,
             sample_text,
@@ -2345,6 +2829,8 @@ mod tests {
                 vec!["ar".to_owned()],
                 vec![],
                 None,
+                None,
+                None,
                 &ops_halluc,
             )
             .unwrap();
@@ -2385,6 +2871,8 @@ mod tests {
                 vec!["ar".to_owned()],
                 vec![],
                 None,
+                None,
+                None,
                 &ops_deg_p1,
             )
             .unwrap();
@@ -2421,6 +2909,8 @@ mod tests {
                 vec!["ar".to_owned()],
                 vec![],
                 None,
+                None,
+                None,
                 &ops_clean_p2,
             )
             .unwrap();
@@ -2447,6 +2937,8 @@ mod tests {
                     vec!["ar".to_owned()],
                     vec![],
                     None,
+                    None,
+                    None,
                     &ops_fail,
                 )
                 .unwrap();
@@ -2465,6 +2957,8 @@ mod tests {
                 None,
                 vec!["ar".to_owned()],
                 vec![],
+                None,
+                None,
                 None,
                 &ops_fail,
             )
@@ -2557,13 +3051,17 @@ mod tests {
                 vec!["ar".to_owned()],
                 vec![],
                 None,
+                None,
+                None,
                 &num_ops,
             )
             .unwrap();
         assert!(!num_state.is_locked());
         assert!(!num_state.is_uncertain());
 
-        // 2. Offline fallback (no candidate models installed) with non-credible v6 -> locked + uncertain=true.
+        // 2. Offline fallback (no candidate models installed) with non-credible v6 -> defers up
+        //    to AUTO_MAX_DEFERRED_PROBE_PAGES (3) so later readable v6 pages (e.g. ja/zh) can still
+        //    lock cleanly, then locks with uncertain=true on page 3.
         let offline_state = AutoLangState::new();
         let offline_ops = Stage2CancelOps {
             v6: vec![
@@ -2587,6 +3085,28 @@ mod tests {
             cand: None,
             stage2_called: AtomicBool::new(false),
         };
+        for page_i in 1..=2 {
+            offline_state
+                .resolve_crops_decision_with_ops(
+                    &crops4,
+                    &[],
+                    &en_cfg,
+                    None,
+                    None,
+                    vec![],
+                    vec![],
+                    None,
+                    None,
+                    None,
+                    &offline_ops,
+                )
+                .unwrap();
+            assert!(
+                !offline_state.is_locked(),
+                "offline page {page_i} should defer"
+            );
+            assert!(offline_state.is_uncertain());
+        }
         offline_state
             .resolve_crops_decision_with_ops(
                 &crops4,
@@ -2597,11 +3117,64 @@ mod tests {
                 vec![],
                 vec![],
                 None,
+                None,
+                None,
                 &offline_ops,
             )
             .unwrap();
         assert!(offline_state.is_locked());
         assert!(offline_state.is_uncertain());
+
+        // 2b. Offline recovery: degraded page 1 (uncertain=true, unlocked) followed by clean
+        //     Japanese page 2 with Kana clears `uncertain` and locks `"ja"` even with zero candidates!
+        let offline_ja_state = AutoLangState::new();
+        offline_ja_state
+            .resolve_crops_decision_with_ops(
+                &crops4,
+                &[],
+                &en_cfg,
+                None,
+                None,
+                vec![],
+                vec![],
+                None,
+                None,
+                None,
+                &offline_ops,
+            )
+            .unwrap();
+        assert!(!offline_ja_state.is_locked());
+        assert!(offline_ja_state.is_uncertain());
+        let ja_ops = Stage2CancelOps {
+            v6: ["合計です", "単価データ", "数量リスト", "備考メモ"]
+                .iter()
+                .map(|t| OcrRecLine {
+                    text: (*t).to_owned(),
+                    confidence: 0.96,
+                })
+                .collect(),
+            cand: None,
+            stage2_called: AtomicBool::new(false),
+        };
+        let (ja_code, _) = offline_ja_state
+            .resolve_crops_decision_with_ops(
+                &crops4,
+                &[],
+                &en_cfg,
+                None,
+                None,
+                vec![],
+                vec![],
+                None,
+                None,
+                None,
+                &ja_ops,
+            )
+            .unwrap();
+        assert_eq!(ja_code, "ja");
+        assert!(offline_ja_state.is_locked());
+        assert_eq!(offline_ja_state.detected_code().as_deref(), Some("ja"));
+        assert!(!offline_ja_state.is_uncertain());
 
         // 3. Stage-2 winning non-v6 recognizer receives cancel_check on remaining non-probe crops.
         let crops20: Vec<RgbImage> = (0..20)
@@ -2642,6 +3215,8 @@ mod tests {
                 None,
                 vec!["ar".to_owned()],
                 vec![],
+                None,
+                None,
                 Some(&cancel_on_stage2),
                 &stage2_ops,
             )
@@ -2757,7 +3332,7 @@ mod tests {
                 };
                 match cand_code {
                     "ar" => Ok(mk(
-                        0.82,
+                        0.78,
                         20,
                         self.ar_cfg.clone(),
                         "المنتج الكمية السعر الإجمالي",
@@ -2813,6 +3388,8 @@ mod tests {
                 None,
                 vec!["ar".to_owned(), "he".to_owned(), "cyrillic".to_owned()],
                 vec![],
+                None,
+                None,
                 None,
                 &ops,
             )
@@ -2939,6 +3516,8 @@ mod tests {
                 vec!["he".to_owned()],
                 vec![],
                 None,
+                None,
+                None,
                 &degraded_ops,
             )
             .unwrap();
@@ -2977,6 +3556,8 @@ mod tests {
                 None,
                 vec!["ar".to_owned()],
                 vec![],
+                None,
+                None,
                 None,
                 &clean_ar_ops,
             )
@@ -3028,11 +3609,1121 @@ mod tests {
                 vec!["he".to_owned()],
                 vec![],
                 None,
+                None,
+                None,
                 &mixed_he_ops,
             )
             .unwrap();
         assert_eq!(mixed_code, "he");
         assert!(mixed_state.is_locked());
         assert!(!mixed_state.is_uncertain());
+    }
+
+    #[test]
+    fn weighted_rec_score_penalizes_empty_crops() {
+        // 12 readable crops at ~0.783 vs 2 numeric crops at 0.95/0.94 + 10 empty crops (< 0.35).
+        let readable: Vec<OcrRecLine> = (0..12)
+            .map(|_| OcrRecLine {
+                text: "Сумма".to_owned(),
+                confidence: 0.783,
+            })
+            .collect();
+        let mut sparse_numeric = vec![
+            OcrRecLine {
+                text: "100".to_owned(),
+                confidence: 0.95,
+            },
+            OcrRecLine {
+                text: "200".to_owned(),
+                confidence: 0.94,
+            },
+        ];
+        sparse_numeric.extend((0..10).map(|_| OcrRecLine {
+            text: String::new(),
+            confidence: 0.0,
+        }));
+
+        let s_read = weighted_rec_score(&readable, Some(12));
+        let s_sparse = weighted_rec_score(&sparse_numeric, Some(12));
+        assert!(
+            (s_read - 0.783).abs() < 1e-3,
+            "expected ~0.783 for 12 readable crops, got {s_read}"
+        );
+        assert!(
+            s_sparse < 0.35,
+            "expected < 0.35 for 2 numeric + 10 empty crops, got {s_sparse}"
+        );
+        assert!(s_read > s_sparse + 0.40);
+    }
+
+    #[test]
+    fn signal0_native_text_hint_requires_dominant_ratio_and_prioritizes_low_ratio() {
+        let installed: HashSet<String> = ["ar", "cyrillic", "el"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        // 1. English engineering text with 4 Greek SI symbols must NOT hard-lock "el".
+        let si_text = "Voltage drop ΔV across load R1 = 4.7 MΩ with leakage current 12 μA \
+                       and total sum ΣP = 42.5 W";
+        assert_eq!(
+            classify_native_text_hint(Some(si_text), &installed),
+            NativeTextHintAction::PrioritizeOnly {
+                script: "el".to_owned()
+            }
+        );
+
+        // 2. Text containing 4 UTF-8 BOMs (`\u{feff}`) must NOT lock "ar" or prioritize anything.
+        assert_eq!(
+            classify_native_text_hint(Some("AB \u{feff}\u{feff}\u{feff}\u{feff}"), &installed),
+            NativeTextHintAction::None
+        );
+
+        // 3. Low-ratio Greek name in English boilerplate returns PrioritizeOnly("el"), which
+        //    promotes `"el"` to `core_cands[0]` during Case C probing so `"el"` is probed first!
+        let greek_name_text = "Quarterly Financial Report Prepared By Νίκος For Board Review";
+        let action3 = classify_native_text_hint(Some(greek_name_text), &installed);
+        assert_eq!(
+            action3,
+            NativeTextHintAction::PrioritizeOnly {
+                script: "el".to_owned()
+            }
+        );
+
+        let en_cfg = resolve_ocr_language_by_name(Some("en"), None).unwrap();
+        let el_cfg = resolve_ocr_language_by_name(Some("el"), None).unwrap();
+        let ru_cfg = resolve_ocr_language_by_name(Some("ru"), None).unwrap();
+        let crops: Vec<RgbImage> = (0..4)
+            .map(|_| RgbImage::from_pixel(120, 32, image::Rgb([255, 255, 255])))
+            .collect();
+
+        struct PrioOps {
+            el_cfg: ResolvedOcrLanguage,
+            ru_cfg: ResolvedOcrLanguage,
+            probed: Mutex<Vec<String>>,
+            v6_good: bool,
+        }
+        impl AutoProbeOps for PrioOps {
+            type Winner = String;
+            fn recognize_v6(
+                &self,
+                crops: &[RgbImage],
+                _cancel_check: Option<CancelCheck<'_>>,
+            ) -> Result<Vec<OcrRecLine>> {
+                if self.v6_good {
+                    let texts = ["Voltage", "Current", "Power", "42.5 W"];
+                    return Ok((0..crops.len())
+                        .map(|i| OcrRecLine {
+                            text: texts[i % texts.len()].to_owned(),
+                            confidence: 0.96,
+                        })
+                        .collect());
+                }
+                let pairs = [("?", 0.30), ("x", 0.25), ("", 0.0), ("1", 0.40)];
+                Ok((0..crops.len())
+                    .map(|i| OcrRecLine {
+                        text: pairs[i % pairs.len()].0.to_owned(),
+                        confidence: pairs[i % pairs.len()].1,
+                    })
+                    .collect())
+            }
+            fn probe_candidate(
+                &self,
+                crops: &[RgbImage],
+                cand_code: &str,
+                _cancel_check: Option<CancelCheck<'_>>,
+            ) -> Result<Option<ProbeCandidateOutcome<Self::Winner>>> {
+                self.probed.lock().unwrap().push(cand_code.to_owned());
+                if cand_code == "el" {
+                    let texts = ["Τιμή", "Ποσότητα", "Σύνολο", "100"];
+                    return Ok(Some(ProbeCandidateOutcome {
+                        score: 0.95,
+                        native_chars: 20,
+                        cfg: self.el_cfg.clone(),
+                        sample_text: "Τιμή Ποσότητα Σύνολο".to_owned(),
+                        lines: (0..crops.len())
+                            .map(|i| OcrRecLine {
+                                text: texts[i % texts.len()].to_owned(),
+                                confidence: 0.95,
+                            })
+                            .collect(),
+                        rec: "el".to_owned(),
+                        native_indices: vec![0, 1, 2],
+                    }));
+                }
+                Ok(Some(ProbeCandidateOutcome {
+                    score: 0.20,
+                    native_chars: 0,
+                    cfg: self.ru_cfg.clone(),
+                    sample_text: String::new(),
+                    lines: vec![
+                        OcrRecLine {
+                            text: String::new(),
+                            confidence: 0.20,
+                        };
+                        crops.len()
+                    ],
+                    rec: cand_code.to_owned(),
+                    native_indices: Vec::new(),
+                }))
+            }
+            fn recognize_winner(
+                &self,
+                _winner: &Self::Winner,
+                crops: &[RgbImage],
+                _cancel_check: Option<CancelCheck<'_>>,
+            ) -> Result<Vec<OcrRecLine>> {
+                Ok(vec![
+                    OcrRecLine {
+                        text: "Τιμή".to_owned(),
+                        confidence: 0.95,
+                    };
+                    crops.len()
+                ])
+            }
+        }
+
+        // Case 1 via Case B fast path: SI symbols priority does NOT interfere -> locks "en" with 0 probes.
+        let ops_si = PrioOps {
+            el_cfg: el_cfg.clone(),
+            ru_cfg: ru_cfg.clone(),
+            probed: Mutex::new(Vec::new()),
+            v6_good: true,
+        };
+        let st_si = AutoLangState::new();
+        let (code_si, _) = st_si
+            .resolve_crops_decision_with_ops(
+                &crops,
+                &[],
+                &en_cfg,
+                None,
+                None,
+                vec!["ar".to_owned(), "cyrillic".to_owned(), "el".to_owned()],
+                vec![],
+                Some("el"),
+                None,
+                None,
+                &ops_si,
+            )
+            .unwrap();
+        assert_eq!(code_si, "en");
+        assert!(st_si.is_locked());
+        assert!(ops_si.probed.lock().unwrap().is_empty());
+
+        // Case 3 via Case C: low-ratio Greek name promotes "el" ahead of "ar"/"cyrillic" -> probes ["el"] only.
+        let ops_prio = PrioOps {
+            el_cfg,
+            ru_cfg,
+            probed: Mutex::new(Vec::new()),
+            v6_good: false,
+        };
+        let st_prio = AutoLangState::new();
+        let (code_prio, _) = st_prio
+            .resolve_crops_decision_with_ops(
+                &crops,
+                &[],
+                &en_cfg,
+                None,
+                None,
+                vec!["ar".to_owned(), "cyrillic".to_owned(), "el".to_owned()],
+                vec![],
+                Some("el"),
+                None,
+                None,
+                &ops_prio,
+            )
+            .unwrap();
+        assert_eq!(code_prio, "el");
+        assert!(st_prio.is_locked());
+        assert_eq!(*ops_prio.probed.lock().unwrap(), vec!["el".to_owned()]);
+
+        // 4. Dominant non-v6 native text (>= 35% alpha ratio, ignoring digits) hard-locks at 0 ms!
+        let dominant_ru = "2026-01-01 100.00 200.00 Сумма Итого";
+        match classify_native_text_hint(Some(dominant_ru), &installed) {
+            NativeTextHintAction::HardLock {
+                script,
+                cleaned_text,
+            } => {
+                assert_eq!(script, "cyrillic");
+                assert_eq!(
+                    canonical_detected_lang_code_with_hint(&script, None, &cleaned_text, None),
+                    "ru"
+                );
+            }
+            other => panic!("expected HardLock(cyrillic), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn auto_lang_sparse_crop_skips_probe_without_uncertain_while_tiny_foreign_table_still_detects()
+    {
+        let en_cfg = resolve_ocr_language_by_name(Some("en"), None).unwrap();
+        let ru_cfg = resolve_ocr_language_by_name(Some("ru"), None).unwrap();
+        let he_cfg = resolve_ocr_language_by_name(Some("he"), None).unwrap();
+        let ar_cfg = resolve_ocr_language_by_name(Some("ar"), None).unwrap();
+
+        struct SparseOps {
+            v6: Vec<OcrRecLine>,
+            winner_code: &'static str,
+            winner_cfg: ResolvedOcrLanguage,
+            winner_text: &'static str,
+            winner_chars: usize,
+            probed: Mutex<Vec<String>>,
+        }
+        impl AutoProbeOps for SparseOps {
+            type Winner = ();
+            fn recognize_v6(
+                &self,
+                crops: &[RgbImage],
+                _cancel_check: Option<CancelCheck<'_>>,
+            ) -> Result<Vec<OcrRecLine>> {
+                Ok(self.v6.iter().take(crops.len()).cloned().collect())
+            }
+            fn probe_candidate(
+                &self,
+                crops: &[RgbImage],
+                cand_code: &str,
+                _cancel_check: Option<CancelCheck<'_>>,
+            ) -> Result<Option<ProbeCandidateOutcome<()>>> {
+                self.probed.lock().unwrap().push(cand_code.to_owned());
+                if cand_code == self.winner_code {
+                    return Ok(Some(ProbeCandidateOutcome {
+                        score: 0.96,
+                        native_chars: self.winner_chars,
+                        cfg: self.winner_cfg.clone(),
+                        sample_text: self.winner_text.to_owned(),
+                        lines: crops
+                            .iter()
+                            .map(|_| OcrRecLine {
+                                text: self.winner_text.to_owned(),
+                                confidence: 0.96,
+                            })
+                            .collect(),
+                        rec: (),
+                        native_indices: (0..crops.len()).collect(),
+                    }));
+                }
+                Ok(None)
+            }
+            fn recognize_winner(
+                &self,
+                _winner: &(),
+                crops: &[RgbImage],
+                _cancel_check: Option<CancelCheck<'_>>,
+            ) -> Result<Vec<OcrRecLine>> {
+                Ok(vec![
+                    OcrRecLine {
+                        text: self.winner_text.to_owned(),
+                        confidence: 0.96,
+                    };
+                    crops.len()
+                ])
+            }
+        }
+
+        let mk = |pairs: &[(&str, f32)]| -> Vec<OcrRecLine> {
+            pairs
+                .iter()
+                .map(|(t, c)| OcrRecLine {
+                    text: (*t).to_owned(),
+                    confidence: *c,
+                })
+                .collect()
+        };
+
+        // 1. Lone crop (len == 1) -> 0 probes, unlocked, !uncertain.
+        let lone_crop = vec![RgbImage::from_pixel(40, 24, image::Rgb([255, 255, 255]))];
+        let ops_lone = SparseOps {
+            v6: mk(&[("?", 0.20)]),
+            winner_code: "cyrillic",
+            winner_cfg: ru_cfg.clone(),
+            winner_text: "Сумма",
+            winner_chars: 10,
+            probed: Mutex::new(Vec::new()),
+        };
+        let st_lone = AutoLangState::new();
+        st_lone
+            .resolve_crops_decision_with_ops(
+                &lone_crop,
+                &[],
+                &en_cfg,
+                None,
+                None,
+                vec!["cyrillic".to_owned(), "ar".to_owned()],
+                vec![],
+                None,
+                None,
+                None,
+                &ops_lone,
+            )
+            .unwrap();
+        assert!(ops_lone.probed.lock().unwrap().is_empty());
+        assert!(!st_lone.is_locked());
+        assert!(!st_lone.is_uncertain());
+
+        // 1b. Empty crops -> clean no-op with 0 probes.
+        let (empty_code, empty_lines) = st_lone
+            .resolve_crops_decision_with_ops(
+                &[],
+                &[],
+                &en_cfg,
+                None,
+                None,
+                vec!["cyrillic".to_owned()],
+                vec![],
+                None,
+                None,
+                None,
+                &ops_lone,
+            )
+            .unwrap();
+        assert_eq!(empty_code, "en");
+        assert!(empty_lines.is_empty());
+        assert!(ops_lone.probed.lock().unwrap().is_empty());
+
+        // 2. 2 crops: 1 confident digit ("1") + 1 tiny 24x24 logo -> 0 probes, unlocked, !uncertain.
+        let two_sparse = vec![
+            RgbImage::from_pixel(30, 24, image::Rgb([255, 255, 255])),
+            RgbImage::from_pixel(24, 24, image::Rgb([255, 255, 255])),
+        ];
+        let ops_two_sparse = SparseOps {
+            v6: mk(&[("1", 0.96), ("", 0.15)]),
+            winner_code: "cyrillic",
+            winner_cfg: ru_cfg.clone(),
+            winner_text: "Сумма",
+            winner_chars: 10,
+            probed: Mutex::new(Vec::new()),
+        };
+        let st_two_sparse = AutoLangState::new();
+        st_two_sparse
+            .resolve_crops_decision_with_ops(
+                &two_sparse,
+                &[],
+                &en_cfg,
+                None,
+                None,
+                vec!["cyrillic".to_owned(), "ar".to_owned()],
+                vec![],
+                None,
+                None,
+                None,
+                &ops_two_sparse,
+            )
+            .unwrap();
+        assert!(ops_two_sparse.probed.lock().unwrap().is_empty());
+        assert!(!st_two_sparse.is_locked());
+        assert!(!st_two_sparse.is_uncertain());
+
+        // 3. Tiny 2x2 Russian table (4 crops) -> probes and locks "ru".
+        let tiny_ru_crops: Vec<RgbImage> = (0..4)
+            .map(|_| RgbImage::from_pixel(140, 28, image::Rgb([255, 255, 255])))
+            .collect();
+        let ops_ru = SparseOps {
+            v6: mk(&[("?", 0.25), ("?", 0.28), ("100", 0.95), ("200", 0.94)]),
+            winner_code: "cyrillic",
+            winner_cfg: ru_cfg,
+            winner_text: "Товар Сумма",
+            winner_chars: 10,
+            probed: Mutex::new(Vec::new()),
+        };
+        let st_ru = AutoLangState::new();
+        let (code_ru, _) = st_ru
+            .resolve_crops_decision_with_ops(
+                &tiny_ru_crops,
+                &[],
+                &en_cfg,
+                None,
+                None,
+                vec!["cyrillic".to_owned()],
+                vec![],
+                None,
+                None,
+                None,
+                &ops_ru,
+            )
+            .unwrap();
+        assert_eq!(code_ru, "ru");
+        assert!(st_ru.is_locked());
+        assert!(!st_ru.is_uncertain());
+
+        // 4. Tiny 2-cell wide Hebrew table (2 crops of 160x28) -> probes and locks "he".
+        let tiny_he_crops = vec![
+            RgbImage::from_pixel(160, 28, image::Rgb([255, 255, 255])),
+            RgbImage::from_pixel(160, 28, image::Rgb([255, 255, 255])),
+        ];
+        let ops_he = SparseOps {
+            v6: mk(&[("?", 0.22), ("?", 0.25)]),
+            winner_code: "he",
+            winner_cfg: he_cfg,
+            winner_text: "מחשב נייד",
+            winner_chars: 8,
+            probed: Mutex::new(Vec::new()),
+        };
+        let st_he = AutoLangState::new();
+        let (code_he, _) = st_he
+            .resolve_crops_decision_with_ops(
+                &tiny_he_crops,
+                &[],
+                &en_cfg,
+                None,
+                None,
+                vec!["he".to_owned()],
+                vec![],
+                None,
+                None,
+                None,
+                &ops_he,
+            )
+            .unwrap();
+        assert_eq!(code_he, "he");
+        assert!(st_he.is_locked());
+        assert!(!st_he.is_uncertain());
+
+        // 5. 1 confident numeric ("100") + 1 wide Arabic text crop (160x28) -> probes and locks "ar".
+        let mixed_ar_crops = vec![
+            RgbImage::from_pixel(40, 28, image::Rgb([255, 255, 255])),
+            RgbImage::from_pixel(160, 28, image::Rgb([255, 255, 255])),
+        ];
+        let ops_ar = SparseOps {
+            v6: mk(&[("100", 0.96), ("?", 0.24)]),
+            winner_code: "ar",
+            winner_cfg: ar_cfg,
+            winner_text: "حاسوب محمول",
+            winner_chars: 10,
+            probed: Mutex::new(Vec::new()),
+        };
+        let st_ar = AutoLangState::new();
+        let (code_ar, _) = st_ar
+            .resolve_crops_decision_with_ops(
+                &mixed_ar_crops,
+                &[],
+                &en_cfg,
+                None,
+                None,
+                vec!["ar".to_owned()],
+                vec![],
+                None,
+                None,
+                None,
+                &ops_ar,
+            )
+            .unwrap();
+        assert_eq!(code_ar, "ar");
+        assert!(st_ar.is_locked());
+        assert!(!st_ar.is_uncertain());
+    }
+
+    #[test]
+    fn auto_lang_rotated_180_interleaving_core_shortcircuit_degraded_winner_and_promoted_extra_guard()
+     {
+        let en_cfg = resolve_ocr_language_by_name(Some("en"), None).unwrap();
+        let ar_cfg = resolve_ocr_language_by_name(Some("ar"), None).unwrap();
+        let te_cfg = resolve_ocr_language_by_name(Some("te"), None).unwrap();
+        let ka_cfg = resolve_ocr_language_by_name(Some("ka"), None).unwrap();
+
+        let make_crops = |n: usize, tag: u8| -> Vec<RgbImage> {
+            (0..n)
+                .map(|_| RgbImage::from_pixel(120, 32, image::Rgb([tag, tag, tag])))
+                .collect()
+        };
+        fn is_180_tag(crops: &[RgbImage]) -> bool {
+            crops.first().is_some_and(|c| c.get_pixel(0, 0)[0] == 180)
+        }
+        let upright_crops = make_crops(4, 255);
+        let raw_h_crops = make_crops(4, 255);
+        let crops_180 = make_crops(4, 180);
+
+        // 1. Upside-down EN detected by v6 on crops_180 with 0 non-v6 probes; state stays unlocked.
+        {
+            struct En180Ops {
+                probed: Mutex<Vec<String>>,
+            }
+            impl AutoProbeOps for En180Ops {
+                type Winner = ();
+                fn recognize_v6(
+                    &self,
+                    crops: &[RgbImage],
+                    _cancel_check: Option<CancelCheck<'_>>,
+                ) -> Result<Vec<OcrRecLine>> {
+                    if is_180_tag(crops) {
+                        return Ok(vec![
+                            OcrRecLine {
+                                text: "Quarterly Revenue".to_owned(),
+                                confidence: 0.94,
+                            };
+                            crops.len()
+                        ]);
+                    }
+                    Ok(vec![
+                        OcrRecLine {
+                            text: "??".to_owned(),
+                            confidence: 0.18,
+                        };
+                        crops.len()
+                    ])
+                }
+                fn probe_candidate(
+                    &self,
+                    _crops: &[RgbImage],
+                    cand_code: &str,
+                    _cancel_check: Option<CancelCheck<'_>>,
+                ) -> Result<Option<ProbeCandidateOutcome<()>>> {
+                    self.probed.lock().unwrap().push(cand_code.to_owned());
+                    Ok(None)
+                }
+                fn recognize_winner(
+                    &self,
+                    _winner: &(),
+                    _crops: &[RgbImage],
+                    _cancel_check: Option<CancelCheck<'_>>,
+                ) -> Result<Vec<OcrRecLine>> {
+                    Ok(Vec::new())
+                }
+            }
+            let st = AutoLangState::new();
+            let ops = En180Ops {
+                probed: Mutex::new(Vec::new()),
+            };
+            let mut rotate_cw = None;
+            let mut checked_180 = false;
+            let (_code, lines) = st
+                .resolve_crops_decision_with_ops(
+                    &upright_crops,
+                    &[],
+                    &en_cfg,
+                    None,
+                    None,
+                    vec!["cyrillic".to_owned(), "ar".to_owned()],
+                    vec!["te".to_owned()],
+                    None,
+                    Some(Orientation180Probe {
+                        raw_h_crops: &raw_h_crops,
+                        crops_180: &crops_180,
+                        rotate_cw: &mut rotate_cw,
+                        checked_180: &mut checked_180,
+                    }),
+                    None,
+                    &ops,
+                )
+                .unwrap();
+            assert_eq!(rotate_cw, Some(180));
+            assert!(lines.is_empty());
+            assert!(ops.probed.lock().unwrap().is_empty());
+            assert!(!st.is_locked());
+        }
+
+        // 2. Upside-down AR stops on `ar` 180° (`probed == ["cyrillic", "cyrillic", "ar", "ar"]`),
+        //    skips ko/he/ta/te/ka, and records `probe_hint_script == Some("ar")`.
+        {
+            struct Ar180Ops {
+                ar_cfg: ResolvedOcrLanguage,
+                probed: Mutex<Vec<String>>,
+            }
+            impl AutoProbeOps for Ar180Ops {
+                type Winner = ();
+                fn recognize_v6(
+                    &self,
+                    crops: &[RgbImage],
+                    _cancel_check: Option<CancelCheck<'_>>,
+                ) -> Result<Vec<OcrRecLine>> {
+                    Ok(vec![
+                        OcrRecLine {
+                            text: "??".to_owned(),
+                            confidence: 0.15,
+                        };
+                        crops.len()
+                    ])
+                }
+                fn probe_candidate(
+                    &self,
+                    crops: &[RgbImage],
+                    cand_code: &str,
+                    _cancel_check: Option<CancelCheck<'_>>,
+                ) -> Result<Option<ProbeCandidateOutcome<()>>> {
+                    self.probed.lock().unwrap().push(cand_code.to_owned());
+                    if cand_code == "ar" && is_180_tag(crops) {
+                        return Ok(Some(ProbeCandidateOutcome {
+                            score: 0.94,
+                            native_chars: 24,
+                            cfg: self.ar_cfg.clone(),
+                            sample_text: "الإجمالي الكمية السعر".to_owned(),
+                            lines: vec![
+                                OcrRecLine {
+                                    text: "الإجمالي".to_owned(),
+                                    confidence: 0.94,
+                                };
+                                crops.len()
+                            ],
+                            rec: (),
+                            native_indices: (0..crops.len()).collect(),
+                        }));
+                    }
+                    Ok(Some(ProbeCandidateOutcome {
+                        score: 0.22,
+                        native_chars: 2,
+                        cfg: self.ar_cfg.clone(),
+                        sample_text: String::new(),
+                        lines: vec![
+                            OcrRecLine {
+                                text: "?".to_owned(),
+                                confidence: 0.22,
+                            };
+                            crops.len()
+                        ],
+                        rec: (),
+                        native_indices: Vec::new(),
+                    }))
+                }
+                fn recognize_winner(
+                    &self,
+                    _winner: &(),
+                    _crops: &[RgbImage],
+                    _cancel_check: Option<CancelCheck<'_>>,
+                ) -> Result<Vec<OcrRecLine>> {
+                    Ok(Vec::new())
+                }
+            }
+            let st = AutoLangState::new();
+            let ops = Ar180Ops {
+                ar_cfg: ar_cfg.clone(),
+                probed: Mutex::new(Vec::new()),
+            };
+            let mut rotate_cw = None;
+            let mut checked_180 = false;
+            st.resolve_crops_decision_with_ops(
+                &upright_crops,
+                &[],
+                &en_cfg,
+                None,
+                None,
+                vec![
+                    "cyrillic".to_owned(),
+                    "ar".to_owned(),
+                    "ko".to_owned(),
+                    "he".to_owned(),
+                ],
+                vec!["ta".to_owned(), "te".to_owned(), "ka".to_owned()],
+                None,
+                Some(Orientation180Probe {
+                    raw_h_crops: &raw_h_crops,
+                    crops_180: &crops_180,
+                    rotate_cw: &mut rotate_cw,
+                    checked_180: &mut checked_180,
+                }),
+                None,
+                &ops,
+            )
+            .unwrap();
+            assert_eq!(rotate_cw, Some(180));
+            assert_eq!(
+                *ops.probed.lock().unwrap(),
+                vec![
+                    "cyrillic".to_owned(),
+                    "cyrillic".to_owned(),
+                    "ar".to_owned(),
+                    "ar".to_owned(),
+                ]
+            );
+            assert_eq!(st.probe_hint_script().as_deref(), Some("ar"));
+            assert!(!st.is_locked());
+        }
+
+        // 3. Core short-circuit (`ar` @ 0.83, 20 chars, margin >= 0.30) stops on ["cyrillic", "ar"].
+        // 4. Degraded noisy AR (0.67, 16 chars, margin +0.37) locks "ar" cleanly (!uncertain).
+        {
+            struct ScoreOps {
+                ar_cfg: ResolvedOcrLanguage,
+                v6_conf: f32,
+                ar_score: f32,
+                ar_chars: usize,
+                probed: Mutex<Vec<String>>,
+            }
+            impl AutoProbeOps for ScoreOps {
+                type Winner = ();
+                fn recognize_v6(
+                    &self,
+                    crops: &[RgbImage],
+                    _cancel_check: Option<CancelCheck<'_>>,
+                ) -> Result<Vec<OcrRecLine>> {
+                    Ok(vec![
+                        OcrRecLine {
+                            text: "??".to_owned(),
+                            confidence: self.v6_conf,
+                        };
+                        crops.len()
+                    ])
+                }
+                fn probe_candidate(
+                    &self,
+                    crops: &[RgbImage],
+                    cand_code: &str,
+                    _cancel_check: Option<CancelCheck<'_>>,
+                ) -> Result<Option<ProbeCandidateOutcome<()>>> {
+                    self.probed.lock().unwrap().push(cand_code.to_owned());
+                    if cand_code == "ar" {
+                        return Ok(Some(ProbeCandidateOutcome {
+                            score: self.ar_score,
+                            native_chars: self.ar_chars,
+                            cfg: self.ar_cfg.clone(),
+                            sample_text: "الإجمالي الكمية السعر المنتج".to_owned(),
+                            lines: vec![
+                                OcrRecLine {
+                                    text: "الإجمالي".to_owned(),
+                                    confidence: self.ar_score,
+                                };
+                                crops.len()
+                            ],
+                            rec: (),
+                            native_indices: (0..crops.len()).collect(),
+                        }));
+                    }
+                    Ok(None)
+                }
+                fn recognize_winner(
+                    &self,
+                    _winner: &(),
+                    crops: &[RgbImage],
+                    _cancel_check: Option<CancelCheck<'_>>,
+                ) -> Result<Vec<OcrRecLine>> {
+                    Ok(vec![
+                        OcrRecLine {
+                            text: "الإجمالي".to_owned(),
+                            confidence: self.ar_score,
+                        };
+                        crops.len()
+                    ])
+                }
+            }
+
+            let st_core_sc = AutoLangState::new();
+            let ops_core_sc = ScoreOps {
+                ar_cfg: ar_cfg.clone(),
+                v6_conf: 0.30,
+                ar_score: 0.83,
+                ar_chars: 20,
+                probed: Mutex::new(Vec::new()),
+            };
+            let (code_sc, _) = st_core_sc
+                .resolve_crops_decision_with_ops(
+                    &upright_crops,
+                    &[],
+                    &en_cfg,
+                    None,
+                    None,
+                    vec!["cyrillic".to_owned(), "ar".to_owned(), "he".to_owned()],
+                    vec!["te".to_owned()],
+                    None,
+                    None,
+                    None,
+                    &ops_core_sc,
+                )
+                .unwrap();
+            assert_eq!(code_sc, "ar");
+            assert_eq!(
+                *ops_core_sc.probed.lock().unwrap(),
+                vec!["cyrillic".to_owned(), "ar".to_owned()]
+            );
+            assert!(st_core_sc.is_locked());
+            assert!(!st_core_sc.is_uncertain());
+
+            let st_deg = AutoLangState::new();
+            let ops_deg = ScoreOps {
+                ar_cfg: ar_cfg.clone(),
+                v6_conf: 0.30,
+                ar_score: 0.67,
+                ar_chars: 16,
+                probed: Mutex::new(Vec::new()),
+            };
+            let (code_deg, _) = st_deg
+                .resolve_crops_decision_with_ops(
+                    &upright_crops,
+                    &[],
+                    &en_cfg,
+                    None,
+                    None,
+                    vec!["ar".to_owned()],
+                    vec![],
+                    None,
+                    None,
+                    None,
+                    &ops_deg,
+                )
+                .unwrap();
+            assert_eq!(code_deg, "ar");
+            assert!(st_deg.is_locked());
+            assert!(!st_deg.is_uncertain());
+        }
+
+        // 5. Cloned tentative AutoLangState preserves parent link & probe_hint_script and
+        //    inherits parent lock via sync_from_parent_if_locked.
+        {
+            let parent = Arc::new(AutoLangState::new());
+            parent.record_probe_hint_script(Some("ar"));
+            let clone = AutoLangState::clone_tentative(Some(&parent)).unwrap();
+            assert_eq!(clone.probe_hint_script().as_deref(), Some("ar"));
+            assert!(!clone.is_locked());
+
+            parent.set_test_state(Some(ar_cfg.clone()), Some("ar".to_owned()), true, false, 0);
+            clone.sync_from_parent_if_locked();
+            assert!(clone.is_locked());
+            assert_eq!(clone.detected_code().as_deref(), Some("ar"));
+            assert!(!clone.is_uncertain());
+        }
+
+        // 6a/6b. Promoted extra scripts (te @ 0.85 on Kannada page, ka @ 0.79 on Telugu page)
+        //        in core_cands[0] NEVER short-circuit < 0.90 or skip extra_cands -> probe & lock true script.
+        {
+            struct CrossExtraOps {
+                first_code: &'static str,
+                first_score: f32,
+                first_cfg: ResolvedOcrLanguage,
+                true_code: &'static str,
+                true_score: f32,
+                true_cfg: ResolvedOcrLanguage,
+                true_sample: &'static str,
+                probed: Mutex<Vec<String>>,
+            }
+            impl AutoProbeOps for CrossExtraOps {
+                type Winner = String;
+                fn recognize_v6(
+                    &self,
+                    crops: &[RgbImage],
+                    _cancel_check: Option<CancelCheck<'_>>,
+                ) -> Result<Vec<OcrRecLine>> {
+                    Ok(vec![
+                        OcrRecLine {
+                            text: "??".to_owned(),
+                            confidence: 0.20,
+                        };
+                        crops.len()
+                    ])
+                }
+                fn probe_candidate(
+                    &self,
+                    crops: &[RgbImage],
+                    cand_code: &str,
+                    _cancel_check: Option<CancelCheck<'_>>,
+                ) -> Result<Option<ProbeCandidateOutcome<String>>> {
+                    self.probed.lock().unwrap().push(cand_code.to_owned());
+                    if cand_code == self.first_code {
+                        return Ok(Some(ProbeCandidateOutcome {
+                            score: self.first_score,
+                            native_chars: 24,
+                            cfg: self.first_cfg.clone(),
+                            sample_text: "promoted".to_owned(),
+                            lines: vec![
+                                OcrRecLine {
+                                    text: "promoted".to_owned(),
+                                    confidence: self.first_score,
+                                };
+                                crops.len()
+                            ],
+                            rec: cand_code.to_owned(),
+                            native_indices: (0..crops.len()).collect(),
+                        }));
+                    }
+                    if cand_code == self.true_code {
+                        return Ok(Some(ProbeCandidateOutcome {
+                            score: self.true_score,
+                            native_chars: 28,
+                            cfg: self.true_cfg.clone(),
+                            sample_text: self.true_sample.to_owned(),
+                            lines: vec![
+                                OcrRecLine {
+                                    text: self.true_sample.to_owned(),
+                                    confidence: self.true_score,
+                                };
+                                crops.len()
+                            ],
+                            rec: cand_code.to_owned(),
+                            native_indices: (0..crops.len()).collect(),
+                        }));
+                    }
+                    Ok(None)
+                }
+                fn recognize_winner(
+                    &self,
+                    _winner: &String,
+                    crops: &[RgbImage],
+                    _cancel_check: Option<CancelCheck<'_>>,
+                ) -> Result<Vec<OcrRecLine>> {
+                    Ok(vec![
+                        OcrRecLine {
+                            text: self.true_sample.to_owned(),
+                            confidence: self.true_score,
+                        };
+                        crops.len()
+                    ])
+                }
+            }
+
+            // 6a: `te` promoted into core_cands[0] scores 0.85 on Kannada page -> still probes `ka` @ 0.96 -> locks `ka`.
+            let st_ka = AutoLangState::new();
+            let ops_ka = CrossExtraOps {
+                first_code: "te",
+                first_score: 0.85,
+                first_cfg: te_cfg.clone(),
+                true_code: "ka",
+                true_score: 0.96,
+                true_cfg: ka_cfg.clone(),
+                true_sample: "ಉತ್ಪನ್ನ ಬೆಲೆ ಪ್ರಮಾಣ",
+                probed: Mutex::new(Vec::new()),
+            };
+            let (code_ka, _) = st_ka
+                .resolve_crops_decision_with_ops(
+                    &upright_crops,
+                    &[],
+                    &en_cfg,
+                    None,
+                    Some("te"),
+                    vec!["te".to_owned(), "ar".to_owned()],
+                    vec!["ta".to_owned(), "ka".to_owned()],
+                    None,
+                    None,
+                    None,
+                    &ops_ka,
+                )
+                .unwrap();
+            assert_eq!(code_ka, "ka");
+            assert!(ops_ka.probed.lock().unwrap().contains(&"ka".to_owned()));
+            assert!(st_ka.is_locked());
+            assert!(!st_ka.is_uncertain());
+
+            // 6b: `ka` promoted into core_cands[0] scores 0.79 on Telugu page -> still probes `te` @ 0.96 -> locks `te`.
+            let st_te = AutoLangState::new();
+            let ops_te = CrossExtraOps {
+                first_code: "ka",
+                first_score: 0.79,
+                first_cfg: ka_cfg,
+                true_code: "te",
+                true_score: 0.96,
+                true_cfg: te_cfg,
+                true_sample: "ఉత్పత్తి ధర పరిమాణం",
+                probed: Mutex::new(Vec::new()),
+            };
+            let (code_te, _) = st_te
+                .resolve_crops_decision_with_ops(
+                    &upright_crops,
+                    &[],
+                    &en_cfg,
+                    None,
+                    Some("ka"),
+                    vec!["ka".to_owned(), "ar".to_owned()],
+                    vec!["ta".to_owned(), "te".to_owned()],
+                    None,
+                    None,
+                    None,
+                    &ops_te,
+                )
+                .unwrap();
+            assert_eq!(code_te, "te");
+            assert!(ops_te.probed.lock().unwrap().contains(&"te".to_owned()));
+            assert!(st_te.is_locked());
+            assert!(!st_te.is_uncertain());
+        }
+
+        // 7. Post-loop 180° guard compares against best upright candidate weighted score (0.72),
+        //    not just v6 (0.15): wb_180 = 0.76 (margin 0.04 < 0.10) MUST NOT trigger 180° rotation
+        //    while setting checked_180 = true.
+        {
+            struct PostLoop180GuardOps {
+                ar_cfg: ResolvedOcrLanguage,
+            }
+            impl AutoProbeOps for PostLoop180GuardOps {
+                type Winner = ();
+                fn recognize_v6(
+                    &self,
+                    crops: &[RgbImage],
+                    _cancel_check: Option<CancelCheck<'_>>,
+                ) -> Result<Vec<OcrRecLine>> {
+                    Ok(vec![
+                        OcrRecLine {
+                            text: "??".to_owned(),
+                            confidence: 0.15,
+                        };
+                        crops.len()
+                    ])
+                }
+                fn probe_candidate(
+                    &self,
+                    crops: &[RgbImage],
+                    _cand_code: &str,
+                    _cancel_check: Option<CancelCheck<'_>>,
+                ) -> Result<Option<ProbeCandidateOutcome<()>>> {
+                    if is_180_tag(crops) {
+                        // wb_180 = 0.76 (below 0.88 & core shortcircuit 0.82 -> checked post-loop).
+                        return Ok(Some(ProbeCandidateOutcome {
+                            score: 0.76,
+                            native_chars: 12,
+                            cfg: self.ar_cfg.clone(),
+                            sample_text: "الإجمالي".to_owned(),
+                            lines: vec![
+                                OcrRecLine {
+                                    text: "الإجمالي".to_owned(),
+                                    confidence: 0.76,
+                                };
+                                crops.len()
+                            ],
+                            rec: (),
+                            native_indices: (0..crops.len()).collect(),
+                        }));
+                    }
+                    // Upright candidate weighted score = 0.72, but fails `qualifies` because native_chars < 6.
+                    Ok(Some(ProbeCandidateOutcome {
+                        score: 0.72,
+                        native_chars: 2,
+                        cfg: self.ar_cfg.clone(),
+                        sample_text: "اب".to_owned(),
+                        lines: vec![
+                            OcrRecLine {
+                                text: "اب".to_owned(),
+                                confidence: 0.72,
+                            };
+                            crops.len()
+                        ],
+                        rec: (),
+                        native_indices: Vec::new(),
+                    }))
+                }
+                fn recognize_winner(
+                    &self,
+                    _winner: &(),
+                    _crops: &[RgbImage],
+                    _cancel_check: Option<CancelCheck<'_>>,
+                ) -> Result<Vec<OcrRecLine>> {
+                    Ok(Vec::new())
+                }
+            }
+
+            let st_guard = AutoLangState::new();
+            let ops_guard = PostLoop180GuardOps { ar_cfg };
+            let mut rotate_cw = None;
+            let mut checked_180 = false;
+            st_guard
+                .resolve_crops_decision_with_ops(
+                    &upright_crops,
+                    &[],
+                    &en_cfg,
+                    None,
+                    None,
+                    vec!["ar".to_owned()],
+                    vec![],
+                    None,
+                    Some(Orientation180Probe {
+                        raw_h_crops: &raw_h_crops,
+                        crops_180: &crops_180,
+                        rotate_cw: &mut rotate_cw,
+                        checked_180: &mut checked_180,
+                    }),
+                    None,
+                    &ops_guard,
+                )
+                .unwrap();
+            assert_eq!(
+                rotate_cw, None,
+                "0.76 vs upright 0.72 (margin 0.04 < 0.10) must not rotate"
+            );
+            assert!(checked_180);
+        }
     }
 }

@@ -1292,7 +1292,7 @@ fn real_sample_pdfs_detect_and_map_tables_accurately() {
     assert_eq!((f_grids[0].num_rows(), f_grids[0].num_cols()), (7, 7));
     assert!(f_grids[0].cell_merges.contains(&(0, 3, 7)));
 
-    // 5. samples/background_checks.pdf: 13x25 bordered bands -> 58 rows with implicit_rows=true
+    // 5. samples/background_checks.pdf: 14x25 bordered bands -> 58 rows with implicit_rows=true
     let (bg_pages, _) = load_input_pages(
         InputSource::Path(sample_path("background_checks.pdf")),
         &cfg1,
@@ -1302,7 +1302,7 @@ fn real_sample_pdfs_detect_and_map_tables_accurately() {
     let b_gray = rgb_to_gray(&bp.image);
     let b_grids = detect_bordered_tables(&b_gray, 1, 2);
     assert_eq!(b_grids.len(), 1);
-    assert_eq!((b_grids[0].num_rows(), b_grids[0].num_cols()), (13, 25));
+    assert_eq!((b_grids[0].num_rows(), b_grids[0].num_cols()), (14, 25));
     assert!(b_grids[0].cell_merges.contains(&(0, 0, 25)));
     let b_toks = bp.native_tokens.as_deref().expect("native tokens");
     let bt = map_tokens_to_table(b_toks, &b_grids[0], bp, 1, true, false);
@@ -1701,4 +1701,660 @@ fn consensus_column_bands_handles_inverted_non_finite_and_extreme_coords() {
         })
         .collect();
     assert!(find_consensus_column_bands(&extreme_lines, 24.0, 12.0, 0.25, 0.50).is_empty());
+}
+
+#[test]
+fn detect_bordered_tables_preserves_dense_60plus_row_and_col_grids() {
+    // 1. Crisp 300-DPI A4 page with a 60-row x 5-col bordered table (row_h=48px, th=2880px).
+    let (w, h) = (2480u32, 3508u32);
+    let mut gray = GrayImage::from_pixel(w, h, Luma([255]));
+    let xs: Vec<u32> = (0..=5).map(|i| 200 + i * 400).collect();
+    let ys: Vec<u32> = (0..=60).map(|i| 200 + i * 48).collect();
+    for &y in &ys {
+        draw_gray_rect(&mut gray, xs[0], y, xs[5] - xs[0] + 2, 2, 0);
+    }
+    for &x in &xs {
+        draw_gray_rect(&mut gray, x, ys[0], 2, ys[60] - ys[0] + 2, 0);
+    }
+    let grids = detect_bordered_tables(&gray, 1, 2);
+    assert_eq!(grids.len(), 1);
+    assert_eq!((grids[0].num_rows(), grids[0].num_cols()), (60, 5));
+
+    // 2. Dense 4-row x 60-col wide bordered table (col_w=45px, tw=2700px) must not collapse cols.
+    let (w2, h2) = (3000u32, 600u32);
+    let mut gray2 = GrayImage::from_pixel(w2, h2, Luma([255]));
+    let xs2: Vec<u32> = (0..=60).map(|i| 150 + i * 45).collect();
+    let ys2: Vec<u32> = (0..=4).map(|i| 100 + i * 90).collect();
+    for &y in &ys2 {
+        draw_gray_rect(&mut gray2, xs2[0], y, xs2[60] - xs2[0] + 2, 2, 0);
+    }
+    for &x in &xs2 {
+        draw_gray_rect(&mut gray2, x, ys2[0], 2, ys2[4] - ys2[0] + 2, 0);
+    }
+    let grids2 = detect_bordered_tables(&gray2, 1, 2);
+    assert_eq!(grids2.len(), 1);
+    assert_eq!((grids2[0].num_rows(), grids2[0].num_cols()), (4, 60));
+}
+
+#[test]
+fn detect_bordered_tables_sub_deskew_tilt_recovers_vlines_without_false_merges() {
+    use pdf_table_extractor::preprocess::estimate_skew_angle;
+
+    let rotate_rgb = |src: &RgbImage, deg: f64| -> RgbImage {
+        let (w, h) = src.dimensions();
+        let rad = deg.to_radians();
+        let c = rad.cos();
+        let s = rad.sin();
+        let cx = (w as f64) * 0.5;
+        let cy = (h as f64) * 0.5;
+        let tx = (1.0 - c) * cx - s * cy;
+        let ty = s * cx + (1.0 - c) * cy;
+        warp_affine_rgb(
+            src,
+            [
+                c as f32, s as f32, tx as f32, -s as f32, c as f32, ty as f32,
+            ],
+            w,
+            h,
+            [255, 255, 255],
+        )
+    };
+
+    let (w, h) = (2400u32, 3000u32);
+    let xs = [300u32, 750, 1200, 1650, 2100];
+    let ys: Vec<u32> = (0..=15)
+        .map(|i| 500 + ((i as f64) * (2000.0 / 15.0)).round() as u32)
+        .collect();
+
+    let draw_rgb_line_rect = |img: &mut RgbImage, x: u32, y: u32, rw: u32, rh: u32| {
+        for py in y..(y + rh).min(img.height()) {
+            for px in x..(x + rw).min(img.width()) {
+                img.put_pixel(px, py, Rgb([0, 0, 0]));
+            }
+        }
+    };
+
+    // 1. Crisp 15-row x 4-col tall bordered table tilted 0.35° and 0.40°.
+    let mut base = RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
+    for &y in &ys {
+        draw_rgb_line_rect(&mut base, xs[0], y, xs[4] - xs[0] + 3, 3);
+    }
+    for &x in &xs {
+        draw_rgb_line_rect(&mut base, x, ys[0], 3, ys[15] - ys[0] + 3);
+    }
+    for tilt_deg in [0.35_f64, 0.40] {
+        let tilted = rotate_rgb(&base, tilt_deg);
+        let tilted_gray = rgb_to_gray(&tilted);
+        if (tilt_deg - 0.35).abs() < 1e-6 {
+            assert!(estimate_skew_angle(&tilted_gray).abs() < 0.5);
+        }
+        let grids = detect_bordered_tables(&tilted_gray, 1, 2);
+        assert_eq!(grids.len(), 1, "tilt={tilt_deg}");
+        assert_eq!((grids[0].num_rows(), grids[0].num_cols()), (15, 4));
+        assert!(
+            grids[0].cell_merges.is_empty(),
+            "tilt={tilt_deg} emitted false merges: {:?}",
+            grids[0].cell_merges
+        );
+    }
+
+    // 2. Same tilted tall table WITH a real horizontal merge on row 0 across cols 1..3.
+    let mut merged_base = RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
+    for &y in &ys {
+        draw_rgb_line_rect(&mut merged_base, xs[0], y, xs[4] - xs[0] + 3, 3);
+    }
+    for &x in &[xs[0], xs[1], xs[3], xs[4]] {
+        draw_rgb_line_rect(&mut merged_base, x, ys[0], 3, ys[15] - ys[0] + 3);
+    }
+    draw_rgb_line_rect(&mut merged_base, xs[2], ys[1], 3, ys[15] - ys[1] + 3);
+    let merged_tilted = rotate_rgb(&merged_base, 0.35);
+    let merged_grids = detect_bordered_tables(&rgb_to_gray(&merged_tilted), 1, 2);
+    assert_eq!(merged_grids.len(), 1);
+    assert_eq!(
+        (merged_grids[0].num_rows(), merged_grids[0].num_cols()),
+        (15, 4)
+    );
+    assert_eq!(merged_grids[0].cell_merges, vec![(0, 1, 3)]);
+}
+
+#[test]
+fn solid_block_filter_preserves_dark_zebra_tables_and_rejects_dark_photo_panels() {
+    let (w, h) = (1400u32, 1000u32);
+    let xs = [100u32, 400, 700, 1000, 1300];
+    let ys: Vec<u32> = (0..=6).map(|i| 100 + i * 70).collect();
+
+    // 1. Dark-navy zebra-striped 6x4 bordered table.
+    let mut zebra = RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
+    for r in 0..6 {
+        if r % 2 == 0 {
+            for py in ys[r]..ys[r + 1] {
+                for px in xs[0]..xs[4] {
+                    zebra.put_pixel(px, py, Rgb([30, 58, 95]));
+                }
+            }
+        }
+    }
+    for &y in &ys {
+        for dy in 0..2 {
+            for px in xs[0]..=xs[4] {
+                zebra.put_pixel(px, y + dy, Rgb([0, 0, 0]));
+            }
+        }
+    }
+    for &x in &xs {
+        for dx in 0..2 {
+            for py in ys[0]..=ys[6] {
+                zebra.put_pixel(x + dx, py, Rgb([0, 0, 0]));
+            }
+        }
+    }
+    let zebra_grids = detect_bordered_tables(&rgb_to_gray(&zebra), 1, 2);
+    assert_eq!(zebra_grids.len(), 1);
+    assert_eq!(
+        (zebra_grids[0].num_rows(), zebra_grids[0].num_cols()),
+        (6, 4)
+    );
+
+    // 2. All-dark inverted-theme 6x4 table with crisp light borders.
+    let mut dark_tbl = RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
+    for py in ys[0]..ys[6] {
+        for px in xs[0]..xs[4] {
+            dark_tbl.put_pixel(px, py, Rgb([30, 58, 95]));
+        }
+    }
+    for &y in &ys {
+        for dy in 0..2 {
+            for px in xs[0]..=xs[4] {
+                dark_tbl.put_pixel(px, y + dy, Rgb([230, 230, 230]));
+            }
+        }
+    }
+    for &x in &xs {
+        for dx in 0..2 {
+            for py in ys[0]..=ys[6] {
+                dark_tbl.put_pixel(x + dx, py, Rgb([230, 230, 230]));
+            }
+        }
+    }
+    let dark_grids = detect_bordered_tables(&rgb_to_gray(&dark_tbl), 1, 2);
+    assert_eq!(dark_grids.len(), 1);
+    assert_eq!((dark_grids[0].num_rows(), dark_grids[0].num_cols()), (6, 4));
+
+    // 3. High-contrast dark graphic panel with irregular heights & missing intersections -> [].
+    let mut photo = GrayImage::from_pixel(w, h, Luma([255]));
+    draw_gray_rect(&mut photo, 200, 150, 500, 500, 35);
+    draw_gray_rect(&mut photo, 210, 160, 230, 50, 235);
+    draw_gray_rect(&mut photo, 460, 160, 230, 50, 235);
+    draw_gray_rect(&mut photo, 210, 240, 230, 400, 70);
+    draw_gray_rect(&mut photo, 460, 240, 230, 400, 80);
+    assert!(detect_bordered_tables(&photo, 1, 2).is_empty());
+}
+
+#[test]
+fn consensus_fallback_in_roi_scoped_and_3band_borderless_tables() {
+    let gray = GrayImage::from_pixel(1200, 1000, Luma([255]));
+    let row_h = 22.0_f32;
+    type CellSpan<'a> = (&'a str, f32, f32);
+    let base_rows: [(f32, [CellSpan<'_>; 4]); 5] = [
+        (
+            120.0,
+            [
+                ("ItemA", 100.0, 250.0),
+                ("10", 370.0, 460.0),
+                ("5.00", 610.0, 720.0),
+                ("50.00", 850.0, 960.0),
+            ],
+        ),
+        (
+            165.0,
+            [
+                ("ItemB", 100.0, 250.0),
+                ("20", 370.0, 460.0),
+                ("4.00", 610.0, 720.0),
+                ("80.00", 850.0, 960.0),
+            ],
+        ),
+        (
+            210.0,
+            [
+                ("ItemC", 100.0, 250.0),
+                ("15", 370.0, 460.0),
+                ("6.00", 610.0, 720.0),
+                ("90.00", 850.0, 960.0),
+            ],
+        ),
+        (
+            255.0,
+            [
+                ("ItemD", 100.0, 250.0),
+                ("5", 370.0, 460.0),
+                ("8.00", 610.0, 720.0),
+                ("40.00", 850.0, 960.0),
+            ],
+        ),
+        (
+            300.0,
+            [
+                ("ItemE", 100.0, 250.0),
+                ("8", 370.0, 460.0),
+                ("3.00", 610.0, 720.0),
+                ("24.00", 850.0, 960.0),
+            ],
+        ),
+    ];
+    let mut base_tokens = Vec::new();
+    for (y, cols) in base_rows {
+        for (txt, x1, x2) in cols {
+            base_tokens.push(tok(txt, x1, y, x2, y + row_h, 1.0));
+        }
+    }
+
+    // 1. ROI table + 1 spanning subtotal across cols 1-3 + col 4 -> must stay 4 cols (not 2!).
+    let sub_row = [
+        tok(
+            "Subtotal across columns 1 to 3",
+            100.0,
+            345.0,
+            740.0,
+            345.0 + row_h,
+            1.0,
+        ),
+        tok("284.00", 850.0, 345.0, 960.0, 345.0 + row_h, 1.0),
+    ];
+    let mut with_sub = base_tokens.clone();
+    with_sub.extend_from_slice(&sub_row);
+    let g_sub = build_roi_scoped_table_grid(&gray, (80, 100, 1020, 400), &with_sub)
+        .expect("ROI table with spanning subtotal should build");
+    assert_eq!(g_sub.num_cols(), 4);
+    assert_eq!(g_sub.num_rows(), 6);
+
+    // 2. ROI table + BOTH spanning header across cols 2-4 AND spanning subtotal across cols 1-3 -> 4 cols.
+    let hdr_row = [
+        tok("Code", 100.0, 75.0, 250.0, 75.0 + row_h, 1.0),
+        tok(
+            "Quantity / Unit Price / Extended Total",
+            370.0,
+            75.0,
+            960.0,
+            75.0 + row_h,
+            1.0,
+        ),
+    ];
+    let mut with_both = hdr_row.to_vec();
+    with_both.extend_from_slice(&base_tokens);
+    with_both.extend_from_slice(&sub_row);
+    let g_both = build_roi_scoped_table_grid(&gray, (80, 60, 1020, 400), &with_both)
+        .expect("ROI table with dual spanning rows should recover all 4 cols");
+    assert_eq!(g_both.num_cols(), 4);
+    assert_eq!(g_both.num_rows(), 7);
+
+    // 3. detect_borderless_tables: 4-col table where 1 spanning row bridges ONLY cols 1-2 -> 4 cols!
+    let mut with_bridge = base_tokens;
+    with_bridge.push(tok(
+        "Combined Label & Qty",
+        100.0,
+        345.0,
+        460.0,
+        345.0 + row_h,
+        1.0,
+    ));
+    with_bridge.push(tok("0.00", 610.0, 345.0, 720.0, 345.0 + row_h, 1.0));
+    with_bridge.push(tok("284.00", 850.0, 345.0, 960.0, 345.0 + row_h, 1.0));
+    let bl_grids = detect_borderless_tables(&with_bridge, 1200, 1000, &[]);
+    assert_eq!(bl_grids.len(), 1);
+    assert_eq!(bl_grids[0].num_cols(), 4);
+    assert_eq!(bl_grids[0].num_rows(), 6);
+}
+
+#[test]
+fn borderless_prose_filter_full_width_invoice_and_exemption_boundaries() {
+    let (page_w, page_h) = (1000u32, 1200u32);
+    let page = blank_page(page_w, page_h);
+    let map_rows = |grid: &DetectedGrid, data: &[&[&str]]| -> Option<Vec<Vec<String>>> {
+        let mut toks = Vec::new();
+        for (r, row) in data.iter().enumerate() {
+            let y1 = (grid.row_bounds[r] + 10) as f32;
+            for (c, txt) in row.iter().enumerate() {
+                toks.push(tok(
+                    txt,
+                    (grid.col_bounds[c] + 10) as f32,
+                    y1,
+                    (grid.col_bounds[c + 1] - 10) as f32,
+                    y1 + 18.0,
+                    0.99,
+                ));
+            }
+        }
+        map_tokens_to_table_with_options(&toks, grid, &page, &MapTableOptions::default())
+            .map(|t| t.rows)
+    };
+
+    // 1. Full-width (w_norm = 0.75 >= 0.60) 3-col financial invoice -> EXEMPTED.
+    let wide_inv3_grid = DetectedGrid {
+        x1: 100,
+        y1: 100,
+        x2: 850,
+        y2: 350,
+        row_bounds: vec![100, 150, 200, 250, 300, 350],
+        col_bounds: vec![100, 560, 680, 850],
+        has_borders: false,
+        cell_merges: Vec::new(),
+    };
+    let wide_inv3_data: &[&[&str]] = &[
+        &["Description", "Qty", "Amount"],
+        &["monthly cloud hosting and storage service", "2", "$120.00"],
+        &["annual domain renewal and dns routing", "1", "$45.50"],
+        &["priority enterprise support tier addon", "3", "$310.00"],
+        &["dedicated backup snapshot retention fee", "4", "$89.99"],
+    ];
+    let got3 = map_rows(&wide_inv3_grid, wide_inv3_data)
+        .expect("full-width 3-col financial invoice must not be rejected");
+    assert_eq!(got3.len(), 5);
+    assert_eq!(got3[1][2], "$120.00");
+
+    // 2. Full-width 2-col borderless invoice table -> EXEMPTED.
+    let wide_inv2_grid = DetectedGrid {
+        x1: 100,
+        y1: 100,
+        x2: 850,
+        y2: 300,
+        row_bounds: vec![100, 150, 200, 250, 300],
+        col_bounds: vec![100, 680, 850],
+        has_borders: false,
+        cell_merges: Vec::new(),
+    };
+    assert!(
+        map_rows(
+            &wide_inv2_grid,
+            &[
+                &["monthly cloud hosting and storage service", "$120.00"],
+                &["annual domain renewal and dns routing", "$45.50"],
+                &["priority enterprise support tier addon", "$310.00"],
+                &["dedicated backup snapshot retention fee", "$89.99"],
+            ]
+        )
+        .is_some()
+    );
+
+    // 3. Full-width 4-col financial table -> EXEMPTED.
+    let wide_inv4_grid = DetectedGrid {
+        x1: 100,
+        y1: 100,
+        x2: 900,
+        y2: 300,
+        row_bounds: vec![100, 150, 200, 250, 300],
+        col_bounds: vec![100, 420, 580, 740, 900],
+        has_borders: false,
+        cell_merges: Vec::new(),
+    };
+    assert!(
+        map_rows(
+            &wide_inv4_grid,
+            &[
+                &[
+                    "monthly cloud hosting and storage service",
+                    "ACCT-2026-0001",
+                    "12,345.67 USD",
+                    "$12,345.67"
+                ],
+                &[
+                    "annual domain renewal and dns routing",
+                    "ACCT-2026-0002",
+                    "1,250.00 USD",
+                    "$1,250.00"
+                ],
+                &[
+                    "priority enterprise support tier addon",
+                    "ACCT-2026-0003",
+                    "3,450.25 USD",
+                    "$3,450.25"
+                ],
+                &[
+                    "dedicated backup snapshot retention fee",
+                    "ACCT-2026-0004",
+                    "890.50 USD",
+                    "$890.50"
+                ],
+            ]
+        )
+        .is_some()
+    );
+
+    // 4. Wide 2-col prose with narrow line-number margin (col_w_frac = 0.05 < 0.08) -> REJECTED.
+    let margin_grid = DetectedGrid {
+        x1: 100,
+        y1: 100,
+        x2: 900,
+        y2: 300,
+        row_bounds: vec![100, 150, 200, 250, 300],
+        col_bounds: vec![100, 140, 900],
+        has_borders: false,
+        cell_merges: Vec::new(),
+    };
+    assert!(
+        map_rows(
+            &margin_grid,
+            &[
+                &[
+                    "1",
+                    "the quarterly report discusses how volatility affected"
+                ],
+                &["2", "operating margins across several industrial sectors"],
+                &["3", "during the second half of the fiscal year while"],
+                &["4", "management expects steady growth across all regions"],
+            ]
+        )
+        .is_none()
+    );
+
+    // 5. Wide 3-col prose newsletter + headline sidebar -> REJECTED.
+    let wide_news_grid = DetectedGrid {
+        x1: 100,
+        y1: 100,
+        x2: 850,
+        y2: 350,
+        row_bounds: vec![100, 150, 200, 250, 300, 350],
+        col_bounds: vec![100, 420, 620, 850],
+        has_borders: false,
+        cell_merges: Vec::new(),
+    };
+    assert!(
+        map_rows(
+            &wide_news_grid,
+            &[
+                &[
+                    "The quarterly report discusses how",
+                    "Editorial Notes",
+                    "SPOTLIGHT"
+                ],
+                &[
+                    "market volatility affected regional",
+                    "written by staff",
+                    "3 New Resource"
+                ],
+                &[
+                    "operating margins across several",
+                    "for spring issue",
+                    "Enhances Tools"
+                ],
+                &[
+                    "industrial sectors during the",
+                    "published online",
+                    "4 NIAAA Expands"
+                ],
+                &[
+                    "second half of the fiscal year.",
+                    "archived copies",
+                    "Factsheet News"
+                ],
+            ]
+        )
+        .is_none()
+    );
+
+    // 6. Narrow (< 0.60) invoice block -> EXEMPTED; narrow non-numeric -> REJECTED.
+    let narrow_grid = DetectedGrid {
+        x1: 420,
+        y1: 100,
+        x2: 910,
+        y2: 300,
+        row_bounds: vec![100, 150, 200, 250, 300],
+        col_bounds: vec![420, 740, 910],
+        has_borders: false,
+        cell_merges: Vec::new(),
+    };
+    assert!(
+        map_rows(
+            &narrow_grid,
+            &[
+                &["netto rabatt abzug", "3393.40"],
+                &["warenumsatz steuer", "136.--"],
+                &["spesen verpackung", "45.--"],
+                &["restbetrag netto", "3074.40"],
+            ]
+        )
+        .is_some()
+    );
+    assert!(
+        map_rows(
+            &narrow_grid,
+            &[
+                &["supports the work", "Spotlight"],
+                &["development and", "Newsletter"],
+                &["commercialization of", "Highlights"],
+                &["research programs", "Resources"],
+            ]
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn map_tokens_preserves_embedded_ltr_phrases_in_rtl_cells() {
+    let page = blank_page(1000, 300);
+    let grid = DetectedGrid {
+        x1: 0,
+        y1: 0,
+        x2: 950,
+        y2: 120,
+        row_bounds: vec![0, 60, 120],
+        col_bounds: vec![0, 750, 950],
+        has_borders: true,
+        cell_merges: Vec::new(),
+    };
+    let cases: &[(&[&str], &str)] = &[
+        (&["New", "York", "إلى", "رحلة"], "رحلة إلى New York"),
+        (&["ACME", "Global", "Corp", "شركة"], "شركة ACME Global Corp"),
+        (&["100", "USD", "المبلغ"], "المبلغ 100 USD"),
+        (
+            &["غدا", "New", "York", "إلى", "رحلة"],
+            "رحلة إلى New York غدا",
+        ),
+        (&["New", "-", "York", "إلى", "رحلة"], "رحلة إلى New - York"),
+        (&["New", "York", ":", "رحلة"], "رحلة : New York"),
+        (&["$", "100", "المبلغ"], "المبلغ $ 100"),
+        (&["الثاني", "الأول"], "الأول الثاني"),
+        (&["ACME", "Global", "Corp"], "ACME Global Corp"),
+    ];
+    for &(words, expected) in cases {
+        let mut toks: Vec<OcrToken> = words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let x = 10.0 + (i as f32) * 90.0;
+                tok(w, x, 10.0, x + 70.0, 35.0, 0.99)
+            })
+            .collect();
+        toks.push(tok("OK", 780.0, 10.0, 900.0, 35.0, 0.99));
+        let tbl = map_tokens_to_table(&toks, &grid, &page, 0, false, true);
+        assert_eq!(tbl.rows[0][0], expected, "words={words:?}");
+    }
+}
+
+#[test]
+fn detect_bordered_tables_keeps_nested_tables_inside_coarse_outer_frames() {
+    let draw_box_outline = |img: &mut GrayImage, x1: u32, y1: u32, x2: u32, y2: u32, w: u32| {
+        draw_gray_rect(img, x1, y1, x2 - x1 + w, w, 0);
+        draw_gray_rect(img, x1, y2, x2 - x1 + w, w, 0);
+        draw_gray_rect(img, x1, y1, w, y2 - y1 + w, 0);
+        draw_gray_rect(img, x2, y1, w, y2 - y1 + w, 0);
+    };
+
+    // 1. 1400x1400 1-row x 2-col outer form border enclosing an 8-row x 4-col bordered table.
+    let (w, h) = (1500u32, 1500u32);
+    let mut img = GrayImage::from_pixel(w, h, Luma([255]));
+    draw_box_outline(&mut img, 50, 50, 1450, 1450, 3);
+    draw_gray_rect(&mut img, 750, 50, 3, 1403, 0);
+    let ixs = [780u32, 940, 1100, 1260, 1420];
+    let iys: Vec<u32> = (0..=8).map(|i| 200 + i * 100).collect();
+    for &y in &iys {
+        draw_gray_rect(&mut img, ixs[0], y, ixs[4] - ixs[0] + 2, 2, 0);
+    }
+    for &x in &ixs {
+        draw_gray_rect(&mut img, x, iys[0], 2, iys[8] - iys[0] + 2, 0);
+    }
+    let grids = detect_bordered_tables(&img, 1, 2);
+    assert_eq!(grids.len(), 1);
+    assert_eq!((grids[0].num_rows(), grids[0].num_cols()), (8, 4));
+    assert!(grids[0].x1 >= 770);
+
+    // 2. 1x2 outer frame enclosing TWO inner bordered tables (one per panel) -> both kept!
+    let lxs = [80u32, 280, 480, 680];
+    let lys: Vec<u32> = (0..=5).map(|i| 300 + i * 90).collect();
+    for &y in &lys {
+        draw_gray_rect(&mut img, lxs[0], y, lxs[3] - lxs[0] + 2, 2, 0);
+    }
+    for &x in &lxs {
+        draw_gray_rect(&mut img, x, lys[0], 2, lys[5] - lys[0] + 2, 0);
+    }
+    let grids_two = detect_bordered_tables(&img, 1, 2);
+    assert_eq!(grids_two.len(), 2);
+    let mut dims: Vec<(usize, usize)> = grids_two
+        .iter()
+        .map(|g| (g.num_rows(), g.num_cols()))
+        .collect();
+    dims.sort_unstable();
+    assert_eq!(dims, vec![(5, 3), (8, 4)]);
+
+    // 3. Coarse 2x2 outer form frame enclosing a finer 6x4 table cleanly inside one cell.
+    let mut img_2x2 = GrayImage::from_pixel(w, h, Luma([255]));
+    draw_box_outline(&mut img_2x2, 50, 50, 1450, 1450, 3);
+    draw_gray_rect(&mut img_2x2, 750, 50, 3, 1403, 0);
+    draw_gray_rect(&mut img_2x2, 50, 750, 1403, 3, 0);
+    let nxs = [780u32, 940, 1100, 1260, 1420];
+    let nys: Vec<u32> = (0..=6).map(|i| 800 + i * 90).collect();
+    for &y in &nys {
+        draw_gray_rect(&mut img_2x2, nxs[0], y, nxs[4] - nxs[0] + 2, 2, 0);
+    }
+    for &x in &nxs {
+        draw_gray_rect(&mut img_2x2, x, nys[0], 2, nys[6] - nys[0] + 2, 0);
+    }
+    let grids_2x2 = detect_bordered_tables(&img_2x2, 1, 2);
+    assert_eq!(grids_2x2.len(), 1);
+    assert_eq!((grids_2x2[0].num_rows(), grids_2x2[0].num_cols()), (6, 4));
+
+    // 4. Guardrail: genuine 6x4 table enclosing a tiny 2x2 boxed cell still keeps only the 6x4.
+    let mut img_guard = GrayImage::from_pixel(1200, 1000, Luma([255]));
+    let gxs = [100u32, 350, 600, 850, 1100];
+    let gys: Vec<u32> = (0..=6).map(|i| 100 + i * 130).collect();
+    for &y in &gys {
+        draw_gray_rect(&mut img_guard, gxs[0], y, gxs[4] - gxs[0] + 3, 3, 0);
+    }
+    for &x in &gxs {
+        draw_gray_rect(&mut img_guard, x, gys[0], 3, gys[6] - gys[0] + 3, 0);
+    }
+    let sxs = [380u32, 470, 560];
+    let sys = [250u32, 295, 340];
+    for &y in &sys {
+        draw_gray_rect(&mut img_guard, sxs[0], y, sxs[2] - sxs[0] + 2, 2, 0);
+    }
+    for &x in &sxs {
+        draw_gray_rect(&mut img_guard, x, sys[0], 2, sys[2] - sys[0] + 2, 0);
+    }
+    let grids_guard = detect_bordered_tables(&img_guard, 1, 2);
+    assert_eq!(grids_guard.len(), 1);
+    assert_eq!(
+        (grids_guard[0].num_rows(), grids_guard[0].num_cols()),
+        (6, 4)
+    );
 }

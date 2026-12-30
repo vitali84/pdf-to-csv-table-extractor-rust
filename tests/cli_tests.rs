@@ -439,6 +439,65 @@ fn cli_runtime_layout_and_languages_management() {
         &[("PDF2CSV_OFFLINE", "1")],
     );
     assert_eq!(offline_lang.status.code(), Some(1));
+
+    // Parent --lang-dir beats PDF2CSV_LANG_DIR on languages & runtime subcommands too,
+    // while subcommand --lang-dir beats parent.
+    let lang_parent_dir = tmp.path().join("lang_parent_prec");
+    let lang_sub_dir = tmp.path().join("lang_sub_prec");
+    let lang_env_dir = tmp.path().join("lang_env_prec");
+    for (dir, code) in [
+        (&lang_parent_dir, "parent_pack_only"),
+        (&lang_sub_dir, "sub_pack_only"),
+        (&lang_env_dir, "env_pack_only"),
+    ] {
+        let p = dir.join("packs").join(code);
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("m.onnx"), b"fake").unwrap();
+        fs::write(
+            p.join("language.json"),
+            format!(r#"{{"code":"{code}","name":"{code}","model_path":"m.onnx"}}"#),
+        )
+        .unwrap();
+    }
+    let langs_parent = run_cli(
+        &[
+            "languages",
+            "--lang-dir",
+            lang_parent_dir.to_str().unwrap(),
+            "list",
+        ],
+        &[("PDF2CSV_LANG_DIR", lang_env_dir.to_str().unwrap())],
+    );
+    assert_eq!(langs_parent.status.code(), Some(0));
+    assert!(stdout_str(&langs_parent).contains("parent_pack_only"));
+    assert!(!stdout_str(&langs_parent).contains("env_pack_only"));
+
+    let langs_sub = run_cli(
+        &[
+            "languages",
+            "--lang-dir",
+            lang_parent_dir.to_str().unwrap(),
+            "list",
+            "--lang-dir",
+            lang_sub_dir.to_str().unwrap(),
+        ],
+        &[("PDF2CSV_LANG_DIR", lang_env_dir.to_str().unwrap())],
+    );
+    assert_eq!(langs_sub.status.code(), Some(0));
+    assert!(stdout_str(&langs_sub).contains("sub_pack_only"));
+    assert!(!stdout_str(&langs_sub).contains("parent_pack_only"));
+
+    let rt_parent = run_cli(
+        &[
+            "runtime",
+            "--lang-dir",
+            parent_dir.to_str().unwrap(),
+            "status",
+        ],
+        &[("PDF2CSV_LANG_DIR", env_dir.to_str().unwrap())],
+    );
+    assert_eq!(rt_parent.status.code(), Some(0));
+    assert!(stdout_str(&rt_parent).contains("parent_langs"));
 }
 
 #[test]
@@ -537,6 +596,39 @@ fn cli_invalid_arguments_exit_2_and_runtime_errors_exit_1() {
         .code(),
         Some(2)
     );
+    for bad_sim in ["nan", "inf", "-inf"] {
+        assert_eq!(
+            run_cli(
+                &[
+                    "extract",
+                    pdf_str,
+                    "-o",
+                    tmp.path().to_str().unwrap(),
+                    "--header-similarity",
+                    bad_sim,
+                ],
+                &[],
+            )
+            .status
+            .code(),
+            Some(2),
+            "bad --header-similarity={bad_sim} must exit 2"
+        );
+    }
+
+    // Corrupt PDF exits cleanly with code 1.
+    let corrupt_pdf = tmp.path().join("corrupt.pdf");
+    fs::write(&corrupt_pdf, b"%PDF-1.4\nnot-valid").unwrap();
+    let corrupt_res = run_cli(
+        &[
+            "extract",
+            corrupt_pdf.to_str().unwrap(),
+            "-o",
+            tmp.path().join("corrupt_out").to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(corrupt_res.status.code(), Some(1));
 
     // Exit code 1: empty image dir, missing password file, strict unavailable device
     let empty_dir = tmp.path().join("empty_imgs");
@@ -1178,4 +1270,96 @@ fn cli_flags_env_json_quiet_and_strict_exit_code_3() {
         stdout_str(&res_strict_prose),
         stderr_str(&res_strict_prose)
     );
+
+    // 8. Tightened CSV/manifest/ZIP/PNG content check on foo.pdf + case-insensitive batch stems.
+    let foo_out = tmp.path().join("foo_tight_out");
+    let foo_dbg = tmp.path().join("foo_tight_dbg");
+    let res_foo = run_cli(
+        &[
+            "extract",
+            foo_str,
+            "-o",
+            foo_out.to_str().unwrap(),
+            "--zip",
+            "--debug-dir",
+            foo_dbg.to_str().unwrap(),
+            "--device",
+            "cpu",
+        ],
+        &[],
+    );
+    assert_eq!(res_foo.status.code(), Some(0), "{}", stderr_str(&res_foo));
+    let foo_csvs = glob_ext(&foo_out, "csv");
+    assert_eq!(foo_csvs.len(), 1);
+    let foo_rows = read_csv_rows(&foo_csvs[0], b',');
+    assert_eq!(foo_rows.len(), 6);
+    assert_eq!(foo_rows[0].len(), 7);
+    assert_eq!(foo_rows[0][0], "Cycle Name");
+    assert_eq!(
+        foo_rows[1..]
+            .iter()
+            .map(|r| r[0].as_str())
+            .collect::<Vec<_>>(),
+        vec!["2012_2", "2145_1", "4234_1", "2032_2", "4171_1"]
+    );
+    assert_eq!(foo_rows[5][2], "173.9");
+    let foo_man_path = foo_out.join("foo_manifest.json");
+    let foo_man: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&foo_man_path).unwrap()).unwrap();
+    assert_eq!(foo_man["total_pages"], 1);
+    assert_eq!(foo_man["logical_table_count"], 1);
+    assert_eq!(foo_man["tables"][0]["data_row_count"], 5);
+    let csv_name = foo_csvs[0].file_name().unwrap().to_str().unwrap();
+    assert_eq!(foo_man["tables"][0]["csv_file"], csv_name);
+    let zip_bytes = fs::read(foo_out.join("foo_tables.zip")).unwrap();
+    let mut zf = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).unwrap();
+    let mut z_csv = Vec::new();
+    std::io::Read::read_to_end(&mut zf.by_name(csv_name).unwrap(), &mut z_csv).unwrap();
+    assert_eq!(z_csv, fs::read(&foo_csvs[0]).unwrap());
+    assert!(zf.by_name("foo_manifest.json").is_ok());
+    let dbg_pngs = glob_ext(&foo_dbg, "png");
+    assert_eq!(dbg_pngs.len(), 1);
+    let dbg_im = image::ImageReader::open(&dbg_pngs[0])
+        .unwrap()
+        .decode()
+        .unwrap();
+    assert!(dbg_im.width() > 100 && dbg_im.height() > 100);
+
+    // Case-insensitive batch stem deduplication (`Report.pdf` + `report.pdf`).
+    let dir_a = tmp.path().join("case_a");
+    let dir_b = tmp.path().join("case_b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    let pdf_upper = dir_a.join("Report.pdf");
+    let pdf_lower = dir_b.join("report.pdf");
+    fs::copy(&foo_pdf, &pdf_upper).unwrap();
+    fs::copy(&foo_pdf, &pdf_lower).unwrap();
+    let case_out = tmp.path().join("case_out");
+    let res_case = run_cli(
+        &[
+            "extract",
+            pdf_upper.to_str().unwrap(),
+            pdf_lower.to_str().unwrap(),
+            "-o",
+            case_out.to_str().unwrap(),
+            "--text-source",
+            "native",
+            "--max-image-dim",
+            "0",
+            "--device",
+            "cpu",
+        ],
+        &[],
+    );
+    assert_eq!(res_case.status.code(), Some(0), "{}", stderr_str(&res_case));
+    let mut manifests: Vec<String> = glob_ext(&case_out, "json")
+        .into_iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    manifests.sort();
+    assert_eq!(
+        manifests,
+        vec!["Report_manifest.json", "report_2_manifest.json"]
+    );
+    assert_eq!(glob_ext(&case_out, "csv").len(), 2);
 }

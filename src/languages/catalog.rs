@@ -1,4 +1,3 @@
-use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -536,6 +535,18 @@ impl LanguagePack {
     }
 }
 
+pub(crate) fn validate_rec_img_shape(
+    shape: (usize, usize, usize),
+) -> Result<(usize, usize, usize)> {
+    let (c, h, w) = shape;
+    if (c != 1 && c != 3) || h == 0 || w == 0 {
+        return Err(PdfToCsvError::InvalidConfig(format!(
+            "Invalid `rec_img_shape` ({c}, {h}, {w}): channels must be 1 or 3 and height/width must be > 0."
+        )));
+    }
+    Ok((c, h, w))
+}
+
 fn parse_rec_img_shape(val: Option<&Value>) -> Result<Option<(usize, usize, usize)>> {
     let Some(val) = val else {
         return Ok(None);
@@ -568,7 +579,7 @@ fn parse_rec_img_shape(val: Option<&Value>) -> Result<Option<(usize, usize, usiz
         }
         dims[idx] = v as usize;
     }
-    Ok(Some((dims[0], dims[1], dims[2])))
+    validate_rec_img_shape((dims[0], dims[1], dims[2])).map(Some)
 }
 
 fn is_unsafe_absolute_raw(raw: &str) -> bool {
@@ -611,20 +622,24 @@ fn resolve_manifest_path(
             )));
         }
 
-        let mut rel_parts: Vec<&OsStr> = Vec::new();
-        for comp in Path::new(raw_str).components() {
-            match comp {
-                Component::Prefix(_) | Component::RootDir => {
-                    return Err(PdfToCsvError::Security(format!(
-                        "Unsafe absolute path for {field_name:?} in language.json: {raw_str:?}"
-                    )));
-                }
-                Component::CurDir => {}
-                Component::Normal(seg) => rel_parts.push(seg),
-                Component::ParentDir => {
+        let mut rel_parts: Vec<&str> = Vec::new();
+        for seg in raw_str.split(['/', '\\']) {
+            match seg {
+                "" | "." => {}
+                ".." => {
                     if rel_parts.pop().is_none() {
                         return Err(PdfToCsvError::Security(format!(
                             "Unsafe path escaping pack directory for {field_name:?} in language.json: {raw_str:?}"
+                        )));
+                    }
+                }
+                part => {
+                    let comp = Path::new(part).components().next();
+                    if matches!(comp, Some(Component::Normal(_))) {
+                        rel_parts.push(part);
+                    } else {
+                        return Err(PdfToCsvError::Security(format!(
+                            "Unsafe absolute path for {field_name:?} in language.json: {raw_str:?}"
                         )));
                     }
                 }
@@ -776,7 +791,7 @@ const BUILTIN_PACK_DEFS: [BuiltinPackDef; BUILTIN_PACK_COUNT] = [
         rapidocr_lang: Some("EN"),
         rec_pad_mode: RecPadMode::Zero,
         rtl: false,
-        description: "Default English PP-OCRv6 model",
+        description: "Default multilingual PP-OCRv6 model (English & Latin scripts)",
     },
     BuiltinPackDef {
         code: "latin",
@@ -788,43 +803,40 @@ const BUILTIN_PACK_DEFS: [BuiltinPackDef; BUILTIN_PACK_COUNT] = [
         rapidocr_lang: Some("LATIN"),
         rec_pad_mode: RecPadMode::Zero,
         rtl: false,
-        description: "Shared Latin script model covering European & global Latin languages",
+        description: "Dedicated RapidOCR LATIN (latin_PP-OCRv5) script model for explicit --lang latin & regional Latin aliases",
     },
-    builtin("de", "German", &["deu", "ger", "german"], "LATIN"),
-    builtin("fr", "French", &["fra", "fre", "french"], "LATIN"),
-    builtin("es", "Spanish", &["spa", "spanish"], "LATIN"),
-    builtin("it", "Italian", &["ita", "italian"], "LATIN"),
-    builtin("pt", "Portuguese", &["por", "portuguese"], "LATIN"),
-    builtin("nl", "Dutch", &["nld", "dutch"], "LATIN"),
-    builtin("pl", "Polish", &["pol", "polish"], "LATIN"),
-    builtin("sv", "Swedish", &["swe", "swedish"], "LATIN"),
-    builtin("da", "Danish", &["dan", "danish"], "LATIN"),
-    builtin("fi", "Finnish", &["fin", "finnish"], "LATIN"),
-    builtin(
-        "no",
-        "Norwegian",
-        &["nor", "nb", "nn", "norwegian"],
-        "LATIN",
-    ),
-    builtin("cs", "Czech", &["ces", "cze", "czech"], "LATIN"),
-    builtin("hu", "Hungarian", &["hun", "hungarian"], "LATIN"),
-    builtin("ro", "Romanian", &["ron", "romanian"], "LATIN"),
-    builtin("tr", "Turkish", &["tur", "turkish"], "LATIN"),
-    builtin("vi", "Vietnamese", &["vie", "vietnamese"], "LATIN"),
-    builtin("id", "Indonesian", &["ind", "indonesian"], "LATIN"),
-    builtin("sw", "Swahili", &["swa", "swahili"], "LATIN"),
+    // Named Latin languages route to PP-OCRv6_rec_small (LangRec.EN), matching or beating
+    // latin_PP-OCRv5 across all 25 named Latin fixtures with zero extra model downloads.
+    builtin("de", "German", &["deu", "ger", "german"], "EN"),
+    builtin("fr", "French", &["fra", "fre", "french"], "EN"),
+    builtin("es", "Spanish", &["spa", "spanish"], "EN"),
+    builtin("it", "Italian", &["ita", "italian"], "EN"),
+    builtin("pt", "Portuguese", &["por", "portuguese"], "EN"),
+    builtin("nl", "Dutch", &["nld", "dutch"], "EN"),
+    builtin("pl", "Polish", &["pol", "polish"], "EN"),
+    builtin("sv", "Swedish", &["swe", "swedish"], "EN"),
+    builtin("da", "Danish", &["dan", "danish"], "EN"),
+    builtin("fi", "Finnish", &["fin", "finnish"], "EN"),
+    builtin("no", "Norwegian", &["nor", "nb", "nn", "norwegian"], "EN"),
+    builtin("cs", "Czech", &["ces", "cze", "czech"], "EN"),
+    builtin("hu", "Hungarian", &["hun", "hungarian"], "EN"),
+    builtin("ro", "Romanian", &["ron", "romanian"], "EN"),
+    builtin("tr", "Turkish", &["tur", "turkish"], "EN"),
+    builtin("vi", "Vietnamese", &["vie", "vietnamese"], "EN"),
+    builtin("id", "Indonesian", &["ind", "indonesian"], "EN"),
+    builtin("sw", "Swahili", &["swa", "swahili"], "EN"),
     builtin(
         "tl",
         "Tagalog / Filipino",
         &["tgl", "fil", "filipino", "tagalog"],
-        "LATIN",
+        "EN",
     ),
-    builtin("ms", "Malay", &["msa", "may", "malay"], "LATIN"),
-    builtin("uz", "Uzbek", &["uzb", "uzbek"], "LATIN"),
-    builtin("az", "Azerbaijani", &["aze", "azerbaijani"], "LATIN"),
-    builtin("af", "Afrikaans", &["afr", "afrikaans"], "LATIN"),
-    builtin("ca", "Catalan", &["cat", "catalan"], "LATIN"),
-    builtin("hr", "Croatian", &["hrv", "croatian"], "LATIN"),
+    builtin("ms", "Malay", &["msa", "may", "malay"], "EN"),
+    builtin("uz", "Uzbek", &["uzb", "uzbek"], "EN"),
+    builtin("az", "Azerbaijani", &["aze", "azerbaijani"], "EN"),
+    builtin("af", "Afrikaans", &["afr", "afrikaans"], "EN"),
+    builtin("ca", "Catalan", &["cat", "catalan"], "EN"),
+    builtin("hr", "Croatian", &["hrv", "croatian"], "EN"),
     BuiltinPackDef {
         code: "cyrillic",
         name: "Cyrillic",

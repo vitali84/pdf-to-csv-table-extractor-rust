@@ -1263,3 +1263,225 @@ fn strip_title_banner_and_stacked_headers_handle_ragged_and_whitespace_cells() {
     assert!(did_flatten);
     assert_eq!(flat[0], vec!["Item", "Region - (USD)", "Region - Qty"]);
 }
+
+#[test]
+fn symbol_only_headers_never_match_or_delete_dash_rows() {
+    assert!(!headers_match(
+        &norm_vec(&["", "", ""]),
+        &norm_vec(&["", "", ""]),
+        0.85,
+        0.55
+    ));
+    assert!(!headers_match(
+        &norm_vec(&["a", ""]),
+        &norm_vec(&["", "b"]),
+        0.0,
+        0.0
+    ));
+    assert!(headers_match(
+        &norm_vec(&["date", ""]),
+        &norm_vec(&["date", ""]),
+        0.85,
+        0.55
+    ));
+
+    let sym_t1 = make_table(
+        1,
+        1,
+        &[
+            &["#", "%", "$"],
+            &["1", "50%", "$10"],
+            &["-", "-", "-"],
+            &["2", "60%", "$20"],
+        ],
+        None,
+        None,
+    );
+    let sym_t2 = make_table(
+        2,
+        1,
+        &[&["*", "†", "‡"], &["foo", "bar", "baz"]],
+        None,
+        None,
+    );
+    let (groups, _) = group_tables(&[sym_t1, sym_t2], &ExtractionConfig::default());
+    assert_eq!(groups.len(), 2);
+    assert_eq!(
+        groups[0].rows,
+        rows(&[&["1", "50%", "$10"], &["-", "-", "-"], &["2", "60%", "$20"]])
+    );
+}
+
+#[test]
+fn normalize_header_text_preserves_unicode_combining_marks() {
+    assert_eq!(normalize_header_text("दिनांक"), "दिनांक");
+    let hindi_forms: HashSet<String> = ["राम", "रीम", "रूम"]
+        .into_iter()
+        .map(normalize_header_text)
+        .collect();
+    assert_eq!(hindi_forms.len(), 3);
+    assert_ne!(normalize_header_text("วันที่"), normalize_header_text("วันที"));
+    assert_eq!(
+        normalize_header_text("סה״כ"),
+        normalize_header_text("סה\"כ")
+    );
+    assert_eq!(normalize_header_text("foo_bar / baz"), "foo bar baz");
+
+    let hi_1 = make_table(
+        1,
+        1,
+        &[&["राम", "दिनांक"], &["100", "2026-01-01"]],
+        None,
+        None,
+    );
+    let hi_2 = make_table(
+        2,
+        1,
+        &[&["रीम", "दिनांक"], &["200", "2026-01-02"]],
+        None,
+        None,
+    );
+    let cfg = ExtractionConfig {
+        merge: MergeMode::Schema,
+        header_similarity: 0.95,
+        ..Default::default()
+    };
+    let (groups, _) = group_tables(&[hi_1, hi_2], &cfg);
+    assert_eq!(groups.len(), 2);
+}
+
+#[test]
+fn wide_empty_edge_column_preserved_for_headerless_continuation() {
+    let spans_4 = [(0.05_f32, 0.30), (0.30, 0.45), (0.45, 0.65), (0.65, 0.95)];
+    let p1 = make_table(
+        1,
+        1,
+        &[
+            &["Item", "Qty", "Price", "Notes"],
+            &["Widget", "2", "$10.00", "Priority"],
+            &["Gadget", "5", "$25.00", ""],
+        ],
+        Some(&spans_4),
+        None,
+    );
+    let p2 = make_table(
+        2,
+        1,
+        &[
+            &["Cable", "10", "$5.00", ""],
+            &["Adapter", "3", "$15.00", ""],
+        ],
+        Some(&spans_4),
+        None,
+    );
+    let (groups, _) = group_tables(&[p1, p2], &ExtractionConfig::default());
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].schema.num_columns, 4);
+    assert_eq!(groups[0].page_numbers(), vec![1, 2]);
+    assert_eq!(groups[0].rows.len(), 4);
+    assert_eq!(groups[0].rows[2], vec!["Cable", "10", "$5.00", ""]);
+
+    // Narrow ghost border edge column (< 0.06) IS still pruned cleanly.
+    let ghost_tbl = make_table(
+        1,
+        1,
+        &[&["", "Key", "Value", ""], &["", "A", "1", ""]],
+        Some(&[(0.0, 0.02), (0.05, 0.50), (0.50, 0.95), (0.95, 0.99)]),
+        None,
+    );
+    let (ghost_groups, _) = group_tables(&[ghost_tbl], &ExtractionConfig::default());
+    assert_eq!(ghost_groups.len(), 1);
+    assert_eq!(ghost_groups[0].schema.num_columns, 2);
+}
+
+#[test]
+fn schema_mixed_confidences_stacked_group_all_and_boundary_helpers() {
+    let spans = [(0.1_f32, 0.5), (0.5, 0.9)];
+    let t_native = make_table(
+        1,
+        1,
+        &[&["Item", "Price"], &["Native1", "$10.00"]],
+        Some(&spans),
+        None,
+    );
+    let mut t_ocr_narrow = make_table(2, 1, &[&["Ocr2", "$20.00"]], Some(&spans), None);
+    t_ocr_narrow.cell_confidences = Some(vec![vec![Some(0.92)]]);
+    let t_native_tail = make_table(3, 1, &[&["Native3", "$30.00"]], Some(&spans), None);
+
+    let (g_mixed, _) = group_tables(
+        &[t_native, t_ocr_narrow, t_native_tail],
+        &ExtractionConfig::default(),
+    );
+    assert_eq!(g_mixed.len(), 1);
+    assert_eq!(g_mixed[0].rows.len(), 3);
+    assert_eq!(
+        g_mixed[0].cell_confidences,
+        Some(vec![
+            vec![None, None],
+            vec![Some(0.92), None],
+            vec![None, None],
+        ])
+    );
+
+    // merge="all" with stacked headers + mixed confidences aligns lengths cleanly.
+    let mut stacked_ocr = make_table(
+        1,
+        1,
+        &[
+            &["Item", "Q1", ""],
+            &["", "Qty", "Total"],
+            &["Desk", "2", "$400"],
+        ],
+        None,
+        Some(&[(0, 1, 3)]),
+    );
+    stacked_ocr.cell_confidences = Some(vec![
+        vec![Some(0.99), Some(0.99), None],
+        vec![None, Some(0.98), Some(0.97)],
+        vec![Some(0.95), Some(0.91), Some(0.93)],
+    ]);
+    let plain_native = make_table(2, 1, &[&["Chair", "4"]], None, None);
+    let cfg_all = ExtractionConfig {
+        merge: MergeMode::All,
+        ..Default::default()
+    };
+    let (g_all, _) = group_tables(&[stacked_ocr, plain_native], &cfg_all);
+    assert_eq!(g_all.len(), 1);
+    assert_eq!(g_all[0].rows.len(), 2);
+    assert_eq!(
+        g_all[0].cell_confidences,
+        Some(vec![
+            vec![Some(0.95), Some(0.91), Some(0.93)],
+            vec![None, None, None],
+        ])
+    );
+
+    // All-empty merge="all" returns empty.
+    let (empty_all, empty_map) =
+        group_tables(&[make_table(1, 1, &[&[" ", ""]], None, None)], &cfg_all);
+    assert!(empty_all.is_empty());
+    assert!(empty_map.is_empty());
+
+    // Single-row headerless table under merge="none" exercises single-row schema typing.
+    let single_row = make_table(1, 1, &[&["Alpha", "42"]], None, None);
+    let (g_none, _) = group_tables(
+        &[single_row],
+        &ExtractionConfig {
+            merge: MergeMode::None,
+            ..Default::default()
+        },
+    );
+    assert_eq!(g_none.len(), 1);
+    assert_eq!(
+        g_none[0].schema.column_types,
+        vec![ColumnType::Text, ColumnType::Numeric]
+    );
+
+    // relative_column_x_iou width-ratio rejection & degenerate inputs.
+    assert_eq!(relative_column_x_iou(&[], &[]), 0.0);
+    assert_eq!(relative_column_x_iou(&[(0.1, 0.1)], &[(0.1, 0.5)]), 0.0);
+    assert_eq!(
+        relative_column_x_iou(&[(0.1, 0.5), (0.5, 0.9)], &[(0.1, 0.25), (0.25, 0.40)]),
+        0.0
+    );
+}

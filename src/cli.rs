@@ -9,7 +9,7 @@ use comfy_table::{Cell, CellAlignment, Color, Table, presets::UTF8_FULL_CONDENSE
 use indicatif::{ProgressBar, ProgressStyle};
 use pdf_table_extractor::download::is_offline_mode;
 use pdf_table_extractor::error::PdfToCsvError;
-use pdf_table_extractor::exporter::{ResultExportOptions, safe_export_stem};
+use pdf_table_extractor::exporter::{ResultExportOptions, append_stem_suffix, safe_export_stem};
 use pdf_table_extractor::extract_tables_with_progress_and_stem;
 use pdf_table_extractor::hardware::{
     CPU_EP, CUDA_EP, MIGRAPHX_EP, ROCM_EP, gpu_install_hints, probe_hardware,
@@ -699,6 +699,24 @@ fn path_looks_like_pdf_cli(path: &Path) -> bool {
         let mut head = [0u8; 1024];
         if let Ok(n) = file.read(&mut head) {
             let slice = &head[..n];
+            let trimmed = slice
+                .iter()
+                .position(|&b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
+                .map_or(&[][..], |idx| &slice[idx..]);
+            if trimmed.starts_with(b"%PDF-") {
+                return true;
+            }
+            let looks_img = slice.starts_with(b"\x89PNG\r\n\x1a\n")
+                || slice.starts_with(b"\xff\xd8\xff")
+                || slice.starts_with(b"BM")
+                || slice.starts_with(b"II*\x00")
+                || slice.starts_with(b"MM\x00*")
+                || slice.starts_with(b"II+\x00")
+                || slice.starts_with(b"MM\x00+")
+                || (slice.len() >= 12 && &slice[..4] == b"RIFF" && &slice[8..12] == b"WEBP");
+            if looks_img {
+                return false;
+            }
             if slice.windows(5).any(|w| w == b"%PDF-") {
                 return true;
             }
@@ -892,11 +910,11 @@ fn run_extract(args: ExtractArgs) -> u8 {
         let base_stem = safe_export_stem(Some(&job_base_stem(&job.source)), Path::new("tables"));
         let mut export_stem = base_stem.clone();
         let mut suffix = 2usize;
-        while used_stems.contains(&export_stem) {
-            export_stem = format!("{base_stem}_{suffix}");
+        while used_stems.contains(&export_stem.to_lowercase()) {
+            export_stem = append_stem_suffix(&base_stem, suffix);
             suffix += 1;
         }
-        used_stems.insert(export_stem.clone());
+        used_stems.insert(export_stem.to_lowercase());
 
         let cfg = ExtractionConfig {
             backend: "opencv".to_owned(),

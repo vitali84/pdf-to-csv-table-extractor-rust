@@ -208,7 +208,7 @@ pub fn canonical_detected_lang_code_with_hint(
             && pack
                 .rapidocr_lang
                 .as_deref()
-                .is_some_and(|l| l.eq_ignore_ascii_case("LATIN"))
+                .is_some_and(|l| l.eq_ignore_ascii_case("EN") || l.eq_ignore_ascii_case("LATIN"))
         {
             return hc;
         }

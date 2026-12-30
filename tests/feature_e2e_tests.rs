@@ -1588,3 +1588,46 @@ fn auto_detect_degraded_page1_does_not_poison_arabic_page2() {
         "unexpected Kana hallucination:\n{all_csv}"
     );
 }
+
+#[test]
+fn auto_detect_cross_hint_telugu_kannada_disambiguation_e2e() {
+    if !models_and_runtime_ready() {
+        return;
+    }
+    let installed = installed_languages();
+    if !installed.contains("te") || !installed.contains("ka") {
+        return;
+    }
+    let dir = scanned_languages_dir();
+    for (fixture_name, wrong_hint, expected_code) in
+        [("scan_ka.pdf", "te", "ka"), ("scan_te.pdf", "ka", "te")]
+    {
+        let fixture_path = dir.join(fixture_name);
+        if !fixture_path.is_file() {
+            continue;
+        }
+        let res = extract_pdf_tables(
+            &fixture_path,
+            &ExtractionConfig {
+                device: DeviceMode::Cpu,
+                text_source: TextSourceMode::Auto,
+                ocr_lang: "auto".to_owned(),
+                ocr_lang_hint: Some(wrong_hint.to_owned()),
+                workers: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{fixture_name} hint={wrong_hint} failed: {e}"));
+        assert_eq!(
+            res.detected_ocr_lang.as_deref(),
+            Some(expected_code),
+            "{fixture_name} with cross-hint {wrong_hint}"
+        );
+        assert!(
+            !res.ocr_lang_uncertain,
+            "{fixture_name} with cross-hint {wrong_hint}"
+        );
+        assert_eq!(res.groups.len(), 1, "{fixture_name}");
+        assert_eq!(res.groups[0].rows.len(), 3, "{fixture_name}");
+    }
+}

@@ -622,10 +622,14 @@ fn tall_scrolling_screenshot_e2e_merges_into_single_table() {
     .expect("tall scrolling screenshot");
 
     assert_eq!(res.total_pages, 1);
+    assert_eq!(
+        res.ocr_pages, 1,
+        "multi-strip page 1 must count as 1 unique OCR page"
+    );
     assert!(
-        res.ocr_pages >= 2,
-        "expected sliced strips, got {}",
-        res.ocr_pages
+        res.raw_tables.len() >= 2,
+        "expected sliced strips to produce >=2 raw tables, got {}",
+        res.raw_tables.len()
     );
     assert_eq!(res.groups.len(), 1);
     let tbl = &res.groups[0];

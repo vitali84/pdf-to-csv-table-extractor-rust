@@ -163,6 +163,85 @@ fn line_bidi_counts(tokens: &[&OcrToken], line_indices: &[usize]) -> (usize, usi
     (rtl_chars, ltr_chars)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenBidiKind {
+    Rtl,
+    Ltr,
+    Neutral,
+}
+
+fn token_bidi_kind(text: &str) -> TokenBidiKind {
+    let mut rtl_chars = 0usize;
+    let mut ltr_chars = 0usize;
+    let mut num_chars = 0usize;
+    for ch in text.chars() {
+        match bidi_class(ch) {
+            BidiClass::R | BidiClass::AL => rtl_chars += 1,
+            BidiClass::L => ltr_chars += 1,
+            BidiClass::EN | BidiClass::AN => num_chars += 1,
+            _ if ch.is_numeric() => num_chars += 1,
+            _ => {}
+        }
+    }
+    if rtl_chars > 0 && rtl_chars >= ltr_chars {
+        TokenBidiKind::Rtl
+    } else if ltr_chars > 0 || num_chars > 0 {
+        TokenBidiKind::Ltr
+    } else {
+        TokenBidiKind::Neutral
+    }
+}
+
+/// Convert visual left-to-right token indices on an RTL line into logical reading order.
+///
+/// Reverses the order of directional runs and reverses RTL tokens within RTL runs while
+/// preserving left-to-right token order inside embedded multi-token LTR/numeric phrases.
+fn order_rtl_line_tokens(tokens: &[&OcrToken], line: &[usize]) -> Vec<usize> {
+    let n = line.len();
+    if n <= 1 {
+        return line.to_vec();
+    }
+    let raw_kinds: Vec<TokenBidiKind> = line
+        .iter()
+        .map(|&i| token_bidi_kind(&tokens[i].text))
+        .collect();
+    let mut kinds: Vec<TokenBidiKind> = Vec::with_capacity(n);
+    for (idx, &kind) in raw_kinds.iter().enumerate() {
+        if kind != TokenBidiKind::Neutral {
+            kinds.push(kind);
+            continue;
+        }
+        let left_l = idx > 0 && raw_kinds[idx - 1] == TokenBidiKind::Ltr;
+        let right_l = idx + 1 < n && raw_kinds[idx + 1] == TokenBidiKind::Ltr;
+        if (left_l && right_l) || (idx == 0 && right_l) {
+            kinds.push(TokenBidiKind::Ltr);
+        } else {
+            kinds.push(TokenBidiKind::Rtl);
+        }
+    }
+
+    let mut runs: Vec<(TokenBidiKind, Vec<usize>)> = Vec::new();
+    for (&tok_idx, kind) in line.iter().zip(kinds) {
+        if let Some(last) = runs.last_mut()
+            && last.0 == kind
+        {
+            last.1.push(tok_idx);
+        } else {
+            runs.push((kind, vec![tok_idx]));
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(n);
+    for (kind, run_toks) in runs.into_iter().rev() {
+        if kind == TokenBidiKind::Rtl {
+            ordered.extend(run_toks.into_iter().rev());
+        } else {
+            ordered.extend(run_toks);
+        }
+    }
+    ordered
+}
+
 pub(crate) fn join_cell_tokens(tokens: &[&OcrToken], rtl: bool) -> String {
     if tokens.is_empty() {
         return String::new();
@@ -175,12 +254,13 @@ pub(crate) fn join_cell_tokens(tokens: &[&OcrToken], rtl: bool) -> String {
         } else {
             let (rtl_chars, ltr_chars) = line_bidi_counts(tokens, &ln);
             // Keep pure-LTR lines (e.g. English names/codes in an Arabic invoice) left-to-right
-            // even when `rtl=true`, while reversing lines that contain RTL characters.
+            // even when `rtl=true`, while reordering lines that contain RTL characters.
             (rtl_chars > 0 && rtl_chars >= ltr_chars) || (rtl && rtl_chars > 0)
         };
         let mut line_str = String::new();
         if use_rtl {
-            for (pos, &i) in ln.iter().rev().enumerate() {
+            let ordered = order_rtl_line_tokens(tokens, &ln);
+            for (pos, i) in ordered.into_iter().enumerate() {
                 if pos > 0 {
                     line_str.push(' ');
                 }
@@ -505,6 +585,7 @@ fn is_false_positive_borderless_prose(
     let mut prose_col_counts: HashMap<usize, usize> = HashMap::new();
     let mut col_cell_lens: HashMap<usize, Vec<f64>> = HashMap::new();
     let mut col_numeric_counts: HashMap<usize, (usize, usize)> = HashMap::new();
+    let mut col_typed_numeric_counts: HashMap<usize, (usize, usize)> = HashMap::new();
 
     for row in rows {
         for (c, cell) in row.iter().take(n_cols).enumerate() {
@@ -523,6 +604,15 @@ fn is_false_positive_borderless_prose(
                 entry.0 += 1;
             }
             entry.1 += 1;
+
+            let typed_entry = col_typed_numeric_counts.entry(c).or_insert((0, 0));
+            if matches!(
+                classify_cell(cell_txt),
+                ColumnType::Numeric | ColumnType::Currency
+            ) {
+                typed_entry.0 += 1;
+            }
+            typed_entry.1 += 1;
 
             let word_count = cell_txt.split_whitespace().count();
             if word_count >= min_prose_words
@@ -557,12 +647,26 @@ fn is_false_positive_borderless_prose(
                 continue;
             }
         }
-        // Exemption 2: 2-3 column financial/invoice blocks with a numeric/currency column.
+        // Exemption 2: financial/invoice blocks with a numeric/currency column.
         if w_norm < 0.60 {
             let has_numeric_other = col_numeric_counts
                 .iter()
                 .any(|(&oc, &(num, tot))| oc != c && tot >= 2 && (num as f64 / tot as f64) >= 0.50);
             if has_numeric_other {
+                continue;
+            }
+        } else {
+            let has_wide_numeric_other =
+                col_typed_numeric_counts.iter().any(|(&oc, &(num, tot))| {
+                    oc != c
+                        && oc + 1 < grid.col_bounds.len()
+                        && (f64::from(grid.col_bounds[oc + 1].saturating_sub(grid.col_bounds[oc]))
+                            / grid_w)
+                            >= 0.08
+                        && tot >= 3
+                        && (num as f64 / tot as f64) >= 0.65
+                });
+            if has_wide_numeric_other {
                 continue;
             }
         }
@@ -976,7 +1080,10 @@ pub fn map_tokens_to_table(
 
 #[cfg(test)]
 mod tests {
-    use super::{find_cell_index, is_structured_cell_value, join_cell_tokens};
+    use super::{
+        DetectedGrid, find_cell_index, is_false_positive_borderless_prose,
+        is_structured_cell_value, join_cell_tokens,
+    };
     use crate::models::OcrToken;
 
     #[test]
@@ -1036,5 +1143,240 @@ mod tests {
         let n = OcrToken::new("100", 10.0, 10.0, 40.0, 24.0);
         let h = OcrToken::new("שלום", 80.0, 10.0, 140.0, 24.0);
         assert_eq!(join_cell_tokens(&[&n, &h], true), "שלום 100");
+    }
+
+    #[test]
+    fn join_cell_tokens_preserves_embedded_ltr_phrases_in_rtl_lines() {
+        let line = |words: &[&str]| -> Vec<OcrToken> {
+            words
+                .iter()
+                .enumerate()
+                .map(|(i, w)| {
+                    let x = 10.0 + (i as f32) * 80.0;
+                    OcrToken::new(*w, x, 10.0, x + 60.0, 30.0)
+                })
+                .collect()
+        };
+
+        let ar_ny = line(&["New", "York", "إلى", "رحلة"]);
+        let ar_ny_refs: Vec<&OcrToken> = ar_ny.iter().collect();
+        assert_eq!(join_cell_tokens(&ar_ny_refs, false), "رحلة إلى New York");
+        assert_eq!(join_cell_tokens(&ar_ny_refs, true), "رحلة إلى New York");
+
+        let cases: &[(&[&str], &str)] = &[
+            (&["ACME", "Global", "Corp", "شركة"], "شركة ACME Global Corp"),
+            (&["100", "USD", "المبلغ"], "المبلغ 100 USD"),
+            (
+                &["غدا", "New", "York", "إلى", "رحلة"],
+                "رحلة إلى New York غدا",
+            ),
+            (&["New", "-", "York", "إلى", "رحلة"], "رحلة إلى New - York"),
+            (&["New", "York", ":", "رحلة"], "رحلة : New York"),
+            (&["$", "100", "المبلغ"], "المبلغ $ 100"),
+            (&["الثاني", "الأول"], "الأول الثاني"),
+            (&["ACME", "Global", "Corp"], "ACME Global Corp"),
+        ];
+        for &(words, expected) in cases {
+            let toks = line(words);
+            let refs: Vec<&OcrToken> = toks.iter().collect();
+            assert_eq!(join_cell_tokens(&refs, true), expected, "words={words:?}");
+        }
+    }
+
+    #[test]
+    fn borderless_prose_filter_exempts_full_width_financial_invoices_and_rejects_prose() {
+        let page_w = 1000u32;
+        let mk_rows = |data: &[&[&str]]| -> Vec<Vec<String>> {
+            data.iter()
+                .map(|r| r.iter().map(|s| (*s).to_owned()).collect())
+                .collect()
+        };
+
+        // 1. Full-width 3-col financial invoice -> exempted.
+        let wide_inv3 = DetectedGrid {
+            x1: 100,
+            y1: 100,
+            x2: 850,
+            y2: 350,
+            row_bounds: vec![100, 150, 200, 250, 300, 350],
+            col_bounds: vec![100, 560, 680, 850],
+            has_borders: false,
+            cell_merges: Vec::new(),
+        };
+        assert!(!is_false_positive_borderless_prose(
+            &wide_inv3,
+            &mk_rows(&[
+                &["Description", "Qty", "Amount"],
+                &["monthly cloud hosting and storage service", "2", "$120.00"],
+                &["annual domain renewal and dns routing", "1", "$45.50"],
+                &["priority enterprise support tier addon", "3", "$310.00"],
+                &["dedicated backup snapshot retention fee", "4", "$89.99"],
+            ]),
+            page_w
+        ));
+
+        // 2. Full-width 2-col financial invoice -> exempted.
+        let wide_inv2 = DetectedGrid {
+            x1: 100,
+            y1: 100,
+            x2: 850,
+            y2: 300,
+            row_bounds: vec![100, 150, 200, 250, 300],
+            col_bounds: vec![100, 680, 850],
+            has_borders: false,
+            cell_merges: Vec::new(),
+        };
+        assert!(!is_false_positive_borderless_prose(
+            &wide_inv2,
+            &mk_rows(&[
+                &["monthly cloud hosting and storage service", "$120.00"],
+                &["annual domain renewal and dns routing", "$45.50"],
+                &["priority enterprise support tier addon", "$310.00"],
+                &["dedicated backup snapshot retention fee", "$89.99"],
+            ]),
+            page_w
+        ));
+
+        // 3. Full-width 4-col financial table -> exempted.
+        let wide_inv4 = DetectedGrid {
+            x1: 100,
+            y1: 100,
+            x2: 900,
+            y2: 300,
+            row_bounds: vec![100, 150, 200, 250, 300],
+            col_bounds: vec![100, 420, 580, 740, 900],
+            has_borders: false,
+            cell_merges: Vec::new(),
+        };
+        assert!(!is_false_positive_borderless_prose(
+            &wide_inv4,
+            &mk_rows(&[
+                &[
+                    "monthly cloud hosting and storage service",
+                    "ACCT-2026-0001",
+                    "12,345.67 USD",
+                    "$12,345.67"
+                ],
+                &[
+                    "annual domain renewal and dns routing",
+                    "ACCT-2026-0002",
+                    "1,250.00 USD",
+                    "$1,250.00"
+                ],
+                &[
+                    "priority enterprise support tier addon",
+                    "ACCT-2026-0003",
+                    "3,450.25 USD",
+                    "$3,450.25"
+                ],
+                &[
+                    "dedicated backup snapshot retention fee",
+                    "ACCT-2026-0004",
+                    "890.50 USD",
+                    "$890.50"
+                ],
+            ]),
+            page_w
+        ));
+
+        // 4. Wide 2-col prose with narrow line-number margin (col_w_frac = 0.05 < 0.08) -> rejected.
+        let margin_grid = DetectedGrid {
+            x1: 100,
+            y1: 100,
+            x2: 900,
+            y2: 300,
+            row_bounds: vec![100, 150, 200, 250, 300],
+            col_bounds: vec![100, 140, 900],
+            has_borders: false,
+            cell_merges: Vec::new(),
+        };
+        assert!(is_false_positive_borderless_prose(
+            &margin_grid,
+            &mk_rows(&[
+                &[
+                    "1",
+                    "the quarterly report discusses how volatility affected"
+                ],
+                &["2", "operating margins across several industrial sectors"],
+                &["3", "during the second half of the fiscal year while"],
+                &["4", "management expects steady growth across all regions"],
+            ]),
+            page_w
+        ));
+
+        // 5. Wide 3-col prose newsletter + headline sidebar -> rejected.
+        let wide_news = DetectedGrid {
+            x1: 100,
+            y1: 100,
+            x2: 850,
+            y2: 350,
+            row_bounds: vec![100, 150, 200, 250, 300, 350],
+            col_bounds: vec![100, 420, 620, 850],
+            has_borders: false,
+            cell_merges: Vec::new(),
+        };
+        assert!(is_false_positive_borderless_prose(
+            &wide_news,
+            &mk_rows(&[
+                &[
+                    "The quarterly report discusses how",
+                    "Editorial Notes",
+                    "SPOTLIGHT"
+                ],
+                &[
+                    "market volatility affected regional",
+                    "written by staff",
+                    "3 New Resource"
+                ],
+                &[
+                    "operating margins across several",
+                    "for spring issue",
+                    "Enhances Tools"
+                ],
+                &[
+                    "industrial sectors during the",
+                    "published online",
+                    "4 NIAAA Expands"
+                ],
+                &[
+                    "second half of the fiscal year.",
+                    "archived copies",
+                    "Factsheet News"
+                ],
+            ]),
+            page_w
+        ));
+
+        // 6. Narrow (< 0.60) invoice block exempted vs narrow non-numeric prose rejected.
+        let narrow = DetectedGrid {
+            x1: 420,
+            y1: 100,
+            x2: 910,
+            y2: 300,
+            row_bounds: vec![100, 150, 200, 250, 300],
+            col_bounds: vec![420, 740, 910],
+            has_borders: false,
+            cell_merges: Vec::new(),
+        };
+        assert!(!is_false_positive_borderless_prose(
+            &narrow,
+            &mk_rows(&[
+                &["netto rabatt abzug", "3393.40"],
+                &["warenumsatz steuer", "136.--"],
+                &["spesen verpackung", "45.--"],
+                &["restbetrag netto", "3074.40"],
+            ]),
+            page_w
+        ));
+        assert!(is_false_positive_borderless_prose(
+            &narrow,
+            &mk_rows(&[
+                &["supports the work", "Spotlight"],
+                &["development and", "Newsletter"],
+                &["commercialization of", "Highlights"],
+                &["research programs", "Resources"],
+            ]),
+            page_w
+        ));
     }
 }

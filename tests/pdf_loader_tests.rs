@@ -1413,3 +1413,171 @@ fn real_pdfium_broken_tounicode_cmap_rejected_by_preflight_and_extraction() {
         assert!(toks.len() >= 3, "expected >=3 tokens, got {toks:?}");
     }
 }
+
+#[test]
+fn dir_and_sequence_enforce_strip_cap_and_pre_downscale_pixel_budget() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Directory & sequence of two tall 600x5000 PNGs must enforce max_pages=2 across strips.
+    let tall_dir = tmp.path().join("tall_dir");
+    fs::create_dir_all(&tall_dir).unwrap();
+    let tall_img = RgbImage::from_pixel(600, 5000, Rgb([255, 255, 255]));
+    let p1 = tall_dir.join("page_1.png");
+    let p2 = tall_dir.join("page_2.png");
+    tall_img.save(&p1).unwrap();
+    tall_img.save(&p2).unwrap();
+
+    let strip_cfg = ExtractionConfig {
+        max_pages: Some(2),
+        max_image_dimension: Some(1000),
+        ..Default::default()
+    };
+    let dir_err = load_input_pages(InputSource::Path(tall_dir), &strip_cfg).unwrap_err();
+    assert!(
+        matches!(dir_err, PdfToCsvError::InvalidConfig(_)),
+        "got {dir_err:?}"
+    );
+    let seq_err = load_input_pages(InputSource::Paths(vec![p1, p2]), &strip_cfg).unwrap_err();
+    assert!(
+        matches!(seq_err, PdfToCsvError::InvalidConfig(_)),
+        "got {seq_err:?}"
+    );
+
+    // 2. Directory & sequence of two 4000x3000 PNGs (24 MP raw) must reject max_total_pixels=15M
+    //    even when max_image_dimension=1000 would downscale each output to 0.75 MP.
+    let big_dir = tmp.path().join("big_dir");
+    fs::create_dir_all(&big_dir).unwrap();
+    let big_img = RgbImage::from_pixel(4000, 3000, Rgb([250, 250, 250]));
+    let b1 = big_dir.join("big_1.png");
+    let b2 = big_dir.join("big_2.png");
+    big_img.save(&b1).unwrap();
+    big_img.save(&b2).unwrap();
+
+    let px_cfg = ExtractionConfig {
+        max_image_dimension: Some(1000),
+        max_total_pixels: Some(15_000_000),
+        ..Default::default()
+    };
+    let big_dir_err = load_input_pages(InputSource::Path(big_dir), &px_cfg).unwrap_err();
+    assert!(
+        matches!(big_dir_err, PdfToCsvError::InvalidConfig(_))
+            && big_dir_err.to_string().contains("max_total_pixels"),
+        "got {big_dir_err:?}"
+    );
+    let big_seq_err = load_input_pages(InputSource::Paths(vec![b1, b2]), &px_cfg).unwrap_err();
+    assert!(
+        matches!(big_seq_err, PdfToCsvError::InvalidConfig(_))
+            && big_seq_err.to_string().contains("max_total_pixels"),
+        "got {big_seq_err:?}"
+    );
+}
+
+#[test]
+fn corrupt_truncated_images_max_pages_16bit_png_and_embedded_xobject_pixel_cap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = ExtractionConfig::default();
+
+    // 1. Real truncated PNG & JPEG fail cleanly with PdfToCsvError::Image.
+    let mut grad = RgbImage::new(200, 200);
+    for y in 0..200u32 {
+        for x in 0..200u32 {
+            grad.put_pixel(
+                x,
+                y,
+                Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8]),
+            );
+        }
+    }
+    let raw_png = encode_png_rgb(&grad);
+    let truncated_png = &raw_png[..raw_png.len().min(64).max(raw_png.len() / 2)];
+    let png_err = load_input_pages(
+        InputSource::Bytes {
+            data: truncated_png,
+            filename_hint: Some("trunc.png".to_owned()),
+        },
+        &cfg,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(png_err, PdfToCsvError::Image(_)),
+        "got {png_err:?}"
+    );
+
+    let raw_jpg = encode_jpeg_rgb(&grad);
+    // Keep SOI + initial JPEG header markers so format sniffing identifies JPEG, then truncate
+    // before the scan header so decoding fails cleanly with PdfToCsvError::Image.
+    let truncated_jpg = &raw_jpg[..raw_jpg.len().min(64)];
+    let jpg_err = load_input_pages(
+        InputSource::Bytes {
+            data: truncated_jpg,
+            filename_hint: Some("trunc.jpg".to_owned()),
+        },
+        &cfg,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(jpg_err, PdfToCsvError::Image(_)),
+        "got {jpg_err:?}"
+    );
+
+    // 2. 16-bit unsigned grayscale PNG preserves mid-gray tones (not blown out to white).
+    let mut gray16 = image::ImageBuffer::<image::Luma<u16>, Vec<u16>>::new(4, 1);
+    gray16.put_pixel(0, 0, image::Luma([0]));
+    gray16.put_pixel(1, 0, image::Luma([16384]));
+    gray16.put_pixel(2, 0, image::Luma([32768]));
+    gray16.put_pixel(3, 0, image::Luma([65535]));
+    let png16_path = tmp.path().join("scan_16bit.png");
+    DynamicImage::ImageLuma16(gray16).save(&png16_path).unwrap();
+    let (p16, _) = load_input_pages(InputSource::Path(png16_path), &cfg).unwrap();
+    assert_eq!(*p16[0].image.get_pixel(0, 0), Rgb([0, 0, 0]));
+    assert_eq!(*p16[0].image.get_pixel(1, 0), Rgb([64, 64, 64]));
+    assert_eq!(*p16[0].image.get_pixel(2, 0), Rgb([128, 128, 128]));
+    assert_eq!(*p16[0].image.get_pixel(3, 0), Rgb([255, 255, 255]));
+
+    // 3. Multi-frame TIFF, directory, and sequence reject selected pages > max_pages cleanly.
+    let f1 = RgbImage::from_pixel(100, 100, Rgb([255, 255, 255]));
+    let f2 = RgbImage::from_pixel(100, 100, Rgb([240, 240, 240]));
+    let f3 = RgbImage::from_pixel(100, 100, Rgb([220, 220, 220]));
+    let tiff_bytes = encode_multiframe_tiff(&[(&f1, None), (&f2, None), (&f3, None)]);
+    let tiff_path = tmp.path().join("three_frames.tiff");
+    fs::write(&tiff_path, &tiff_bytes).unwrap();
+    let max2_cfg = ExtractionConfig {
+        max_pages: Some(2),
+        ..Default::default()
+    };
+    assert!(matches!(
+        load_input_pages(InputSource::Path(tiff_path), &max2_cfg).unwrap_err(),
+        PdfToCsvError::InvalidConfig(_)
+    ));
+
+    let img_dir = tmp.path().join("three_imgs");
+    fs::create_dir_all(&img_dir).unwrap();
+    f1.save(img_dir.join("p1.png")).unwrap();
+    f2.save(img_dir.join("p2.png")).unwrap();
+    f3.save(img_dir.join("p3.png")).unwrap();
+    assert!(matches!(
+        load_input_pages(InputSource::Path(img_dir), &max2_cfg).unwrap_err(),
+        PdfToCsvError::InvalidConfig(_)
+    ));
+    assert!(matches!(
+        load_input_pages(InputSource::Images(vec![f1, f2, f3]), &max2_cfg).unwrap_err(),
+        PdfToCsvError::InvalidConfig(_)
+    ));
+
+    // 4. Embedded PDF XObject pixel-cap rejection on foo_scanned.pdf (>500x500 embedded image).
+    if pdfium_ready() && sample_path("foo_scanned.pdf").is_file() {
+        let xobj_cfg = ExtractionConfig {
+            pdf_mode: PdfMode::Embedded,
+            max_page_pixels: Some(100_000),
+            ..Default::default()
+        };
+        let xobj_err =
+            load_input_pages(InputSource::Path(sample_path("foo_scanned.pdf")), &xobj_cfg)
+                .unwrap_err();
+        assert!(
+            matches!(xobj_err, PdfToCsvError::InvalidConfig(_))
+                && xobj_err.to_string().contains("max_page_pixels"),
+            "got {xobj_err:?}"
+        );
+    }
+}

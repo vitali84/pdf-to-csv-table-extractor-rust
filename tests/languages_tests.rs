@@ -159,19 +159,28 @@ fn builtin_catalog_has_51_languages_and_all_resolve_without_warnings() {
         );
     }
 
-    // Script route checks matching RapidOCR v3.10.0 ONNX models.
+    // Script route checks matching RapidOCR v3.10.0 ONNX models:
+    // the 25 named Latin packs route directly to PP-OCRv6 (`EN`), while explicit `latin`
+    // and regional aliases (`sk`, `lv`, etc.) preserve `LATIN` (`latin_PP-OCRv5`).
     let route_checks = [
         ("en", "EN", "PP-OCRv6_rec_small.onnx"),
-        ("de", "LATIN", "latin_PP-OCRv5_rec_mobile.onnx"),
-        ("fr,en", "LATIN", "latin_PP-OCRv5_rec_mobile.onnx"),
-        ("es", "LATIN", "latin_PP-OCRv5_rec_mobile.onnx"),
-        ("da", "LATIN", "latin_PP-OCRv5_rec_mobile.onnx"),
-        ("fi", "LATIN", "latin_PP-OCRv5_rec_mobile.onnx"),
-        ("cs", "LATIN", "latin_PP-OCRv5_rec_mobile.onnx"),
-        ("id", "LATIN", "latin_PP-OCRv5_rec_mobile.onnx"),
-        ("sw", "LATIN", "latin_PP-OCRv5_rec_mobile.onnx"),
-        ("fil", "LATIN", "latin_PP-OCRv5_rec_mobile.onnx"),
-        ("ms", "LATIN", "latin_PP-OCRv5_rec_mobile.onnx"),
+        ("latin", "LATIN", "latin_PP-OCRv5_rec_mobile.onnx"),
+        ("de", "EN", "PP-OCRv6_rec_small.onnx"),
+        ("fr,en", "EN", "PP-OCRv6_rec_small.onnx"),
+        ("es", "EN", "PP-OCRv6_rec_small.onnx"),
+        ("da", "EN", "PP-OCRv6_rec_small.onnx"),
+        ("fi", "EN", "PP-OCRv6_rec_small.onnx"),
+        ("cs", "EN", "PP-OCRv6_rec_small.onnx"),
+        ("hu", "EN", "PP-OCRv6_rec_small.onnx"),
+        ("ro", "EN", "PP-OCRv6_rec_small.onnx"),
+        ("pl", "EN", "PP-OCRv6_rec_small.onnx"),
+        ("tr", "EN", "PP-OCRv6_rec_small.onnx"),
+        ("vi", "EN", "PP-OCRv6_rec_small.onnx"),
+        ("az", "EN", "PP-OCRv6_rec_small.onnx"),
+        ("id", "EN", "PP-OCRv6_rec_small.onnx"),
+        ("sw", "EN", "PP-OCRv6_rec_small.onnx"),
+        ("fil", "EN", "PP-OCRv6_rec_small.onnx"),
+        ("ms", "EN", "PP-OCRv6_rec_small.onnx"),
         ("sk", "LATIN", "latin_PP-OCRv5_rec_mobile.onnx"),
         ("ru", "CYRILLIC", "cyrillic_PP-OCRv5_rec_mobile.onnx"),
         ("uk+en", "CYRILLIC", "cyrillic_PP-OCRv5_rec_mobile.onnx"),
@@ -1058,4 +1067,558 @@ fn custom_pack_install_requires_base_det_when_requested_and_canonicalizes_root()
         install_language_with_offline("cust_det", Some(&target_lang_dir), true, Some(true))
             .unwrap();
     assert_eq!(own_det.len(), 1);
+}
+
+#[test]
+fn bom_custom_rapidocr_fields_dot_backups_backslash_traversal_and_shape_validation() {
+    use pdf_table_extractor::languages::try_register_language;
+
+    let _guard = REGISTRY_TEST_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let lang_dir = tmp.path().join("langs");
+    fs::create_dir_all(&lang_dir).unwrap();
+
+    // 1. BOM U+FEFF must NOT count as Arabic; U+FEFC still counts.
+    assert_eq!(
+        count_script_chars_for("\u{feff}\u{feff}\u{feff}\u{feff}\u{feff}", "ar"),
+        0
+    );
+    assert_eq!(
+        detect_non_v6_script_from_text("\u{feff}\u{feff}\u{feff}\u{feff}Hello World"),
+        None
+    );
+    assert_eq!(count_script_chars_for("\u{fefc}", "ar"), 1);
+
+    // 2. Custom pack using `rapidocr_lang` forwards det_model_path, keys_path, rec_img_shape, rec_pad_mode.
+    let custom_det = tmp.path().join("c_det.onnx");
+    let custom_keys = tmp.path().join("c_keys.txt");
+    fs::write(&custom_det, b"det").unwrap();
+    fs::write(&custom_keys, "a\nb\n").unwrap();
+    let mut pack = LanguagePack::new("custom_latin_opts");
+    pack.name = "Custom Latin Opts".to_owned();
+    pack.rapidocr_lang = Some("LATIN".to_owned());
+    pack.det_model_path = Some(custom_det.clone());
+    pack.keys_path = Some(custom_keys.clone());
+    pack.rec_img_shape = Some((3, 48, 320));
+    pack.rec_pad_mode = RecPadMode::White;
+    try_register_language(pack).unwrap();
+    let _unreg = UnregisterGuard("custom_latin_opts");
+    let res_opts =
+        resolve_ocr_language_by_name(Some("custom_latin_opts"), Some(&lang_dir)).unwrap();
+    assert_eq!(res_opts.lang_rec, "LATIN");
+    assert_eq!(
+        res_opts.det_model_path.as_deref(),
+        Some(custom_det.as_path())
+    );
+    assert_eq!(res_opts.keys_path.as_deref(), Some(custom_keys.as_path()));
+    assert_eq!(res_opts.rec_img_shape, Some((3, 48, 320)));
+    assert_eq!(res_opts.rec_pad_mode, RecPadMode::White);
+
+    // 3. Leftover dot-prefixed backup dirs under packs/ are ignored by loader.
+    let dot_lang_dir = tmp.path().join("dot_packs");
+    let bak_dir = dot_lang_dir.join("packs/.ghost_bak_999_deadbeef");
+    touch_file(&bak_dir.join("rec.onnx"), b"old");
+    touch_file(
+        &bak_dir.join("language.json"),
+        br#"{"code":"ghost","model_path":"rec.onnx"}"#,
+    );
+    assert!(load_installed_languages(Some(&dot_lang_dir)).is_empty());
+
+    // 4. rec_img_shape validation rejects invalid channels / zero dimensions everywhere.
+    for bad_shape in [
+        (3, 0, 320),
+        (0, 48, 320),
+        (2, 48, 320),
+        (4, 48, 320),
+        (3, 48, 0),
+    ] {
+        let mut p = LanguagePack::new("badshape_reg");
+        p.rapidocr_lang = Some("LATIN".to_owned());
+        p.rec_img_shape = Some(bad_shape);
+        assert!(
+            matches!(
+                try_register_language(p),
+                Err(PdfToCsvError::InvalidConfig(_))
+            ),
+            "expected error for {bad_shape:?}"
+        );
+        assert!(matches!(
+            add_custom_language_with_options(
+                "badshape_add",
+                CustomLanguageOptions {
+                    rapidocr_lang: Some("LATIN"),
+                    rec_img_shape: Some(bad_shape),
+                    lang_dir: Some(&lang_dir),
+                    ..Default::default()
+                }
+            ),
+            Err(PdfToCsvError::InvalidConfig(_))
+        ));
+    }
+    let bad_shape_dir = tmp.path().join("bad_shape_manifest");
+    touch_file(
+        &bad_shape_dir.join("language.json"),
+        br#"{"code":"bad_json_shape","rapidocr_lang":"LATIN","rec_img_shape":[2,48,320]}"#,
+    );
+    assert!(matches!(
+        install_language_pack_from_path(&bad_shape_dir, Some(&lang_dir)),
+        Err(PdfToCsvError::InvalidConfig(_))
+    ));
+
+    // 5. Backslash traversal in language.json and ZIP entries, dot entries, malformed manifests.
+    let bs_manifest_zip = tmp.path().join("bs_manifest.zip");
+    write_zip(
+        &bs_manifest_zip,
+        &[(
+            "pack/language.json",
+            br#"{"code":"win_esc","model_path":"..\\..\\evil.onnx"}"#,
+        )],
+    );
+    assert!(matches!(
+        install_language_pack_from_path(&bs_manifest_zip, Some(&lang_dir)),
+        Err(PdfToCsvError::Security(_))
+    ));
+
+    let bs_entry_zip = tmp.path().join("bs_entry.zip");
+    write_zip(&bs_entry_zip, &[("..\\..\\evil.onnx", b"boom")]);
+    assert!(matches!(
+        install_language_pack_from_path(&bs_entry_zip, Some(&lang_dir)),
+        Err(PdfToCsvError::Security(_))
+    ));
+
+    let dot_zip = tmp.path().join("dot_entry.zip");
+    write_zip(&dot_zip, &[(".", b"not-a-dir")]);
+    assert!(matches!(
+        install_language_pack_from_path(&dot_zip, Some(&lang_dir)),
+        Err(PdfToCsvError::Security(_))
+    ));
+
+    let no_manifest_zip = tmp.path().join("no_manifest.zip");
+    write_zip(&no_manifest_zip, &[("readme.txt", b"hi")]);
+    assert!(matches!(
+        install_language_pack_from_path(&no_manifest_zip, Some(&lang_dir)),
+        Err(PdfToCsvError::InvalidConfig(_))
+    ));
+
+    let nondict_dir = tmp.path().join("nondict_dir");
+    touch_file(&nondict_dir.join("language.json"), b"[]");
+    assert!(matches!(
+        install_language_pack_from_path(&nondict_dir, Some(&lang_dir)),
+        Err(PdfToCsvError::InvalidConfig(_))
+    ));
+
+    let missing_ref_dir = tmp.path().join("missing_ref_dir");
+    touch_file(
+        &missing_ref_dir.join("language.json"),
+        br#"{"code":"miss_m","model_path":"absent.onnx"}"#,
+    );
+    assert!(matches!(
+        install_language_pack_from_path(&missing_ref_dir, Some(&lang_dir)),
+        Err(PdfToCsvError::Io(_))
+    ));
+}
+
+#[test]
+fn named_latin_packs_route_to_ppocrv6_and_preserve_explicit_latin_compat() {
+    let _guard = REGISTRY_TEST_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let empty_dir = tmp.path().join("empty_langs");
+    fs::create_dir_all(&empty_dir).unwrap();
+
+    let migrated_latin_codes = [
+        "de", "fr", "es", "it", "pt", "nl", "pl", "sv", "da", "fi", "no", "cs", "hu", "ro", "tr",
+        "vi", "id", "sw", "tl", "ms", "uz", "az", "af", "ca", "hr",
+    ];
+    for code in migrated_latin_codes {
+        let resolved = resolve_ocr_language_by_name(Some(code), Some(&empty_dir)).unwrap();
+        assert!(resolved.warnings.is_empty(), "code={code}");
+        assert_eq!(resolved.lang_rec, "EN", "code={code}");
+        assert_eq!(
+            resolved.rec_model_spec.unwrap().filename,
+            "PP-OCRv6_rec_small.onnx",
+            "code={code}"
+        );
+        assert_eq!(resolved.pack.as_ref().unwrap().code, code);
+    }
+
+    // Bilingual specs with English still preserve the named pack and PP-OCRv6 route.
+    for (bilingual, expected_code) in [("hu,en", "hu"), ("de+en", "de"), ("en,ro", "ro")] {
+        let res_bi = resolve_ocr_language_by_name(Some(bilingual), Some(&empty_dir)).unwrap();
+        assert!(res_bi.warnings.is_empty());
+        assert_eq!(res_bi.lang_rec, "EN");
+        assert_eq!(
+            res_bi.rec_model_spec.unwrap().filename,
+            "PP-OCRv6_rec_small.onnx"
+        );
+        assert_eq!(res_bi.pack.as_ref().unwrap().code, expected_code);
+    }
+
+    // Explicit `latin` and regional aliases remain on `LATIN` (`latin_PP-OCRv5_rec_mobile.onnx`).
+    for legacy_code in ["latin", "la", "sk", "sl", "lt", "lv", "et", "is"] {
+        let res_lat = resolve_ocr_language_by_name(Some(legacy_code), Some(&empty_dir)).unwrap();
+        assert!(res_lat.warnings.is_empty(), "legacy={legacy_code}");
+        assert_eq!(res_lat.lang_rec, "LATIN", "legacy={legacy_code}");
+        assert_eq!(
+            res_lat.rec_model_spec.unwrap().filename,
+            "latin_PP-OCRv5_rec_mobile.onnx",
+            "legacy={legacy_code}"
+        );
+        assert_eq!(res_lat.pack.as_ref().unwrap().code, "latin");
+    }
+
+    // Custom pack explicitly requesting rapidocr_lang="LATIN" still resolves to LATIN.
+    let custom_dir = tmp.path().join("custom_latin_compat");
+    add_custom_language_with_options(
+        "my_latin_v5",
+        CustomLanguageOptions {
+            name: Some("Explicit Latin v5 Pack"),
+            rapidocr_lang: Some("LATIN"),
+            lang_dir: Some(&custom_dir),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let res_custom_lat =
+        resolve_ocr_language_by_name(Some("my_latin_v5"), Some(&custom_dir)).unwrap();
+    assert!(res_custom_lat.warnings.is_empty());
+    assert_eq!(res_custom_lat.lang_rec, "LATIN");
+    assert_eq!(
+        res_custom_lat.rec_model_spec.unwrap().filename,
+        "latin_PP-OCRv5_rec_mobile.onnx"
+    );
+
+    // `canonical_detected_lang_code_with_hint` preserves migrated named Latin hints & `latin`.
+    for (hint_lang, sample_text, expected) in [
+        ("hu", "Vezeték Nélküli Billentyű", "hu"),
+        ("hu,en", "Kiegészítő", "hu"),
+        ("de", "Höhenverstellbar Größe", "de"),
+        ("ro", "Tastatură Fără Fir", "ro"),
+        ("pl", "Usługi Ilość", "pl"),
+        ("tr", "Ürün Adı", "tr"),
+        ("cs", "Přenosný Počítač", "cs"),
+        ("fr", "Catégorie Matériel", "fr"),
+        ("az", "Məhsulun Adı", "az"),
+        ("latin", "Größe", "latin"),
+        ("hu", "Plain ASCII Total 3200", "en"),
+        ("ru", "Café Größe", "en"),
+        ("zh", "Café Größe", "en"),
+        ("he", "Café Größe", "en"),
+    ] {
+        assert_eq!(
+            canonical_detected_lang_code_with_hint("en", Some(hint_lang), sample_text, None),
+            expected,
+            "hint={hint_lang:?} text={sample_text:?}"
+        );
+    }
+}
+
+#[test]
+fn offline_mode_migrated_latin_packs_work_with_only_ppocrv6_cached_and_live_e2e() {
+    use std::path::PathBuf;
+
+    use image::imageops::{FilterType, blur, resize};
+    use image::{ImageFormat, RgbImage};
+    use pdf_table_extractor::extract_pdf_tables;
+    use pdf_table_extractor::models::{DeviceMode, ExtractionConfig};
+    use pdf_table_extractor::pdf_loader::{InputSource, load_input_pages};
+    use pdf_table_extractor::runtime::get_runtime_status;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ro_dir = tmp.path().join("ro_v6_only");
+    let ro_rapid = ro_dir.join("rapidocr");
+    let v6_rec = ro_rapid.join("PP-OCRv6_rec_small.onnx");
+    let v6_det = ro_rapid.join("PP-OCRv6_det_small.onnx");
+    touch_file(&v6_rec, b"v6-rec-only");
+    touch_file(&v6_det, b"v6-det-only");
+
+    #[cfg(unix)]
+    struct RestorePermsGuard(Vec<PathBuf>);
+    #[cfg(unix)]
+    impl Drop for RestorePermsGuard {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            for p in &self.0 {
+                let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+
+    {
+        #[cfg(unix)]
+        let _ro_guard = {
+            use std::os::unix::fs::PermissionsExt;
+            let guard = RestorePermsGuard(vec![ro_dir.clone(), ro_rapid.clone()]);
+            fs::set_permissions(&ro_rapid, fs::Permissions::from_mode(0o555)).unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            guard
+        };
+
+        for lang_code in ["en", "hu", "ro", "pl", "tr", "de", "fr", "cs", "hu,en"] {
+            let cfg = resolve_ocr_language_by_name(Some(lang_code), Some(&ro_dir)).unwrap();
+            assert!(cfg.warnings.is_empty(), "lang={lang_code}");
+            assert_eq!(cfg.lang_rec, "EN", "lang={lang_code}");
+            assert_eq!(cfg.model_path.as_deref(), Some(v6_rec.as_path()));
+            assert_eq!(cfg.det_model_path.as_deref(), Some(v6_det.as_path()));
+        }
+
+        // Explicit `latin` still requires `latin_PP-OCRv5_rec_mobile.onnx` offline.
+        let lat_err =
+            install_language_with_offline("latin", Some(&ro_dir), false, Some(true)).unwrap_err();
+        assert!(matches!(lat_err, PdfToCsvError::OfflineBlocked(_)));
+    }
+
+    // Once `latin_PP-OCRv5_rec_mobile.onnx` is cached, explicit `latin` resolves cleanly.
+    let cached_latin = ro_rapid.join("latin_PP-OCRv5_rec_mobile.onnx");
+    fs::write(&cached_latin, b"latin-v5-cached").unwrap();
+    let cfg_latin = resolve_ocr_language_by_name(Some("latin"), Some(&ro_dir)).unwrap();
+    assert_eq!(cfg_latin.lang_rec, "LATIN");
+    assert_eq!(
+        cfg_latin.model_path.as_deref(),
+        Some(cached_latin.as_path())
+    );
+
+    // Live E2E check when real models & fixtures are available locally.
+    let fixtures_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/scanned_languages");
+    let real_lang_dir = get_languages_dir(None);
+    let real_rec = real_lang_dir.join("rapidocr/PP-OCRv6_rec_small.onnx");
+    let real_det = real_lang_dir.join("rapidocr/PP-OCRv6_det_small.onnx");
+    let real_ori = real_lang_dir.join("layout/pp_lcnet_doc_ori.onnx");
+    let real_layout = real_lang_dir.join("layout/docling_layout_egret_medium.onnx");
+    if !(fixtures_dir.join("manifest.json").is_file()
+        && real_rec.is_file()
+        && real_det.is_file()
+        && real_ori.is_file()
+        && real_layout.is_file()
+        && get_runtime_status(None).iter().all(|s| s.installed))
+    {
+        return;
+    }
+
+    // Stage an isolated directory containing ONLY PP-OCRv6 (zero latin_PP-OCRv5_rec_mobile.onnx),
+    // plus the cached native runtime shared libraries (`runtime/`) required by offline Rust runs.
+    let live_ro = tmp.path().join("live_ro_v6_only");
+    let live_rapid = live_ro.join("rapidocr");
+    fs::create_dir_all(&live_rapid).unwrap();
+    for (src, dst_name) in [
+        (&real_rec, "PP-OCRv6_rec_small.onnx"),
+        (&real_det, "PP-OCRv6_det_small.onnx"),
+    ] {
+        let dst = live_rapid.join(dst_name);
+        if fs::hard_link(src, &dst).is_err() {
+            fs::copy(src, &dst).unwrap();
+        }
+    }
+    let real_runtime = real_lang_dir.join("runtime");
+    if real_runtime.is_dir() {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_runtime, live_ro.join("runtime")).unwrap();
+        #[cfg(not(unix))]
+        {
+            for st in get_runtime_status(None) {
+                if let Some(rel) = st.path.strip_prefix(&real_lang_dir).ok() {
+                    let dst = live_ro.join(rel);
+                    if let Some(parent) = dst.parent() {
+                        fs::create_dir_all(parent).unwrap();
+                    }
+                    fs::copy(&st.path, &dst).unwrap();
+                }
+            }
+        }
+    }
+    assert!(!live_rapid.join("latin_PP-OCRv5_rec_mobile.onnx").exists());
+
+    // Live offline extraction of `scan_hu.pdf` with ONLY PP-OCRv6 cached in a read-only dir.
+    let hu_pdf = fixtures_dir.join("scan_hu.pdf");
+    let res_hu = {
+        #[cfg(unix)]
+        let _live_ro_guard = {
+            use std::os::unix::fs::PermissionsExt;
+            let guard = RestorePermsGuard(vec![live_ro.clone(), live_rapid.clone()]);
+            fs::set_permissions(&live_rapid, fs::Permissions::from_mode(0o555)).unwrap();
+            fs::set_permissions(&live_ro, fs::Permissions::from_mode(0o555)).unwrap();
+            guard
+        };
+        extract_pdf_tables(
+            &hu_pdf,
+            &ExtractionConfig {
+                device: DeviceMode::Cpu,
+                ocr_lang: "hu".to_owned(),
+                lang_dir: Some(live_ro.clone()),
+                ori_model_path: Some(real_ori.clone()),
+                layout_model_path: Some(real_layout.clone()),
+                workers: 1,
+                deskew: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    assert!(res_hu.warnings.is_empty(), "warnings={:?}", res_hu.warnings);
+    assert_eq!(res_hu.groups.len(), 1);
+    let got_hu = res_hu.groups[0].csv_rows();
+    assert_eq!(got_hu[2][0], "Vezeték Nélküli Billentyű");
+    assert_eq!(got_hu[2][1], "Kiegészítő");
+
+    // Explicit migrated Latin packs (`hu`, `ro`, `pl`, `tr`) exact diacritics.
+    let manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(fixtures_dir.join("manifest.json")).unwrap())
+            .unwrap();
+    let entries: HashMap<String, &serde_json::Value> = manifest["languages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["code"].as_str().unwrap().to_owned(), e))
+        .collect();
+
+    for (code, req_cells) in [
+        (
+            "hu",
+            &[
+                "Vezeték Nélküli Billentyű",
+                "Kiegészítő",
+                "Hordozható Számítógép",
+                "Összeg",
+            ][..],
+        ),
+        ("ro", &["Tastatură Fără Fir", "Întreținere Anuală"][..]),
+        (
+            "pl",
+            &["Usługi", "Ilość", "Komputer Przenośny", "Sprzęt"][..],
+        ),
+    ] {
+        let entry = entries[code];
+        let res = extract_pdf_tables(
+            fixtures_dir.join(entry["pdf"].as_str().unwrap()),
+            &ExtractionConfig {
+                device: DeviceMode::Cpu,
+                ocr_lang: code.to_owned(),
+                workers: 1,
+                deskew: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.ocr_pages, 1);
+        assert_eq!(res.groups.len(), 1);
+        let got_rows = res.groups[0].csv_rows();
+        let exp_rows: Vec<Vec<String>> = entry["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|c| c.as_str().unwrap().to_owned())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(got_rows, exp_rows, "explicit ocr_lang={code}");
+        for req in req_cells {
+            assert!(got_rows.iter().flatten().any(|c| c == req), "missing {req}");
+        }
+    }
+
+    // Explicit `tr` preserves Turkish dotless-i in `Ürün Adı` and `Taşınabilir`.
+    let tr_entry = entries["tr"];
+    let res_tr = extract_pdf_tables(
+        fixtures_dir.join(tr_entry["pdf"].as_str().unwrap()),
+        &ExtractionConfig {
+            device: DeviceMode::Cpu,
+            ocr_lang: "tr".to_owned(),
+            workers: 1,
+            deskew: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res_tr.ocr_pages, 1);
+    assert_eq!(res_tr.groups.len(), 1);
+    let tr_rows = res_tr.groups[0].csv_rows();
+    assert_eq!(tr_rows.len(), 4);
+    assert!(tr_rows.iter().all(|r| r.len() == 4));
+    assert_eq!(tr_rows[0][0], "Ürün Adı");
+    assert_eq!(tr_rows[1][0], "Taşınabilir Bilgisayar");
+
+    // Degraded Hungarian scan (0.72x downscale -> upscale, blur, low-contrast 0.82, JPEG q=55)
+    // retains exact 16/16 cells and high OCR confidence under explicit `ocr_lang="hu"`.
+    let hu_entry = entries["hu"];
+    let hu_exp_rows: Vec<Vec<String>> = hu_entry["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            r.as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c.as_str().unwrap().to_owned())
+                .collect()
+        })
+        .collect();
+    let (hu_pages, _) = load_input_pages(
+        InputSource::Path(hu_pdf),
+        &ExtractionConfig {
+            dpi: 200,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let src_hu = &hu_pages[0].image;
+    let (w, h) = src_hu.dimensions();
+    let small = resize(
+        src_hu,
+        ((w as f32) * 0.72) as u32,
+        ((h as f32) * 0.72) as u32,
+        FilterType::Triangle,
+    );
+    let up = resize(&small, w, h, FilterType::Triangle);
+    let blurred = blur(&up, 0.8);
+    let mut low_contrast = RgbImage::new(w, h);
+    let mut mean_acc = 0u64;
+    for p in blurred.pixels() {
+        mean_acc += u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2]);
+    }
+    let mean = (mean_acc as f32) / (3.0 * (w as f32) * (h as f32));
+    for (x, y, p) in blurred.enumerate_pixels() {
+        let adj = |v: u8| -> u8 { (mean + (f32::from(v) - mean) * 0.82).clamp(0.0, 255.0) as u8 };
+        low_contrast.put_pixel(x, y, image::Rgb([adj(p[0]), adj(p[1]), adj(p[2])]));
+    }
+    let mut jbuf = std::io::Cursor::new(Vec::new());
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jbuf, 55)
+        .encode_image(&low_contrast)
+        .unwrap();
+    let deg_img = image::load_from_memory_with_format(jbuf.get_ref(), ImageFormat::Jpeg)
+        .unwrap()
+        .to_rgb8();
+    let deg_res = pdf_table_extractor::extract_tables(
+        InputSource::Images(vec![deg_img]),
+        &ExtractionConfig {
+            device: DeviceMode::Cpu,
+            ocr_lang: "hu".to_owned(),
+            workers: 1,
+            deskew: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(deg_res.ocr_pages, 1);
+    assert_eq!(deg_res.groups.len(), 1);
+    let deg_grp = &deg_res.groups[0];
+    assert_eq!(deg_grp.csv_rows(), hu_exp_rows);
+    let deg_confs: Vec<f32> = deg_grp
+        .cell_confidences
+        .iter()
+        .flatten()
+        .flatten()
+        .flatten()
+        .copied()
+        .collect();
+    assert!(!deg_confs.is_empty());
+    assert!(deg_confs.iter().copied().fold(f32::INFINITY, f32::min) >= 0.90);
+    let mean_conf = pdf_table_extractor::exporter::compute_result_quality(&deg_res)
+        .0
+        .mean_ocr_confidence
+        .unwrap();
+    assert!(mean_conf >= 0.95, "mean_conf={mean_conf}");
 }

@@ -217,6 +217,10 @@ pub fn add_custom_language_with_options(
         Some(raw) if !raw.trim().is_empty() => Some(validate_rapidocr_lang_name(raw)?),
         _ => None,
     };
+    let valid_rec_img_shape = opts
+        .rec_img_shape
+        .map(super::catalog::validate_rec_img_shape)
+        .transpose()?;
 
     // Validate all source files BEFORE creating any directories on disk.
     let valid_model = validate_src_file(opts.model_path, "ONNX recognition model")?;
@@ -279,7 +283,7 @@ pub fn add_custom_language_with_options(
         model_path: staged_model,
         keys_path: staged_keys,
         det_model_path: staged_det,
-        rec_img_shape: opts.rec_img_shape,
+        rec_img_shape: valid_rec_img_shape,
         rec_pad_mode: opts.rec_pad_mode,
         rtl: opts.rtl,
         description: opts.description.unwrap_or("").trim().to_owned(),
@@ -679,6 +683,7 @@ pub fn load_installed_languages_with_warnings(
     };
     let mut pack_dirs: Vec<PathBuf> = entries
         .filter_map(|e| e.ok())
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
         .map(|e| e.path())
         .filter(|p| p.is_dir())
         .collect();

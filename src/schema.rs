@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rapidfuzz::fuzz;
+use unicode_general_category::{GeneralCategory, get_general_category};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::models::{
@@ -420,13 +421,39 @@ fn is_year_label(value: &str) -> bool {
         && (s.starts_with("19") || s.starts_with("20") || s == "2100")
 }
 
-/// Normalize a column header (NFKC + Unicode casefold + word tokens) for fuzzy comparison.
+#[inline]
+fn is_header_word_char(ch: char) -> bool {
+    !matches!(
+        get_general_category(ch),
+        GeneralCategory::ConnectorPunctuation
+            | GeneralCategory::DashPunctuation
+            | GeneralCategory::OpenPunctuation
+            | GeneralCategory::ClosePunctuation
+            | GeneralCategory::InitialPunctuation
+            | GeneralCategory::FinalPunctuation
+            | GeneralCategory::OtherPunctuation
+            | GeneralCategory::MathSymbol
+            | GeneralCategory::CurrencySymbol
+            | GeneralCategory::ModifierSymbol
+            | GeneralCategory::OtherSymbol
+            | GeneralCategory::Control
+            | GeneralCategory::Format
+            | GeneralCategory::Surrogate
+            | GeneralCategory::PrivateUse
+            | GeneralCategory::Unassigned
+            | GeneralCategory::SpaceSeparator
+            | GeneralCategory::LineSeparator
+            | GeneralCategory::ParagraphSeparator
+    )
+}
+
+/// Normalize a column header (NFKC + Unicode casefold, preserving combining marks) for fuzzy comparison.
 pub fn normalize_header_text(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut pending_space = false;
 
     let mut push_folded = |fc: char| {
-        if fc.is_alphanumeric() {
+        if is_header_word_char(fc) {
             if pending_space && !out.is_empty() {
                 out.push(' ');
             }
@@ -439,7 +466,15 @@ pub fn normalize_header_text(value: &str) -> String {
 
     if value.is_ascii() {
         for b in value.bytes() {
-            push_folded(b.to_ascii_lowercase() as char);
+            if b.is_ascii_alphanumeric() {
+                if pending_space && !out.is_empty() {
+                    out.push(' ');
+                }
+                pending_space = false;
+                out.push(b.to_ascii_lowercase() as char);
+            } else if !out.is_empty() {
+                pending_space = true;
+            }
         }
         return out;
     }
@@ -622,8 +657,14 @@ fn normalize_table_grid_with_confs(table: &ExtractedTable) -> NormalizedGrid {
             continue;
         }
         let is_edge = col_idx == 0 || col_idx == width - 1;
-        let is_tiny_sliver = x_spans.is_some_and(|xs| (xs[col_idx].1 - xs[col_idx].0) < 0.025_f32);
-        if !is_edge && !is_tiny_sliver {
+        let drop_col = match x_spans {
+            Some(xs) => {
+                let col_width = xs[col_idx].1 - xs[col_idx].0;
+                (is_edge && col_width < 0.06_f32) || (!is_edge && col_width < 0.025_f32)
+            }
+            None => is_edge,
+        };
+        if !drop_col {
             keep_indices.push(col_idx);
         }
     }
@@ -1218,14 +1259,20 @@ where
     I: ExactSizeIterator<Item = Cow<'a, str>>,
 {
     let n = headers_a.len();
-    if n != iter_b.len() || n == 0 {
+    if n != iter_b.len() || n == 0 || !headers_a.iter().any(|h| !h.as_ref().is_empty()) {
         return false;
     }
 
     let mut score_sum = 0.0_f64;
+    let mut non_empty_pairs = 0usize;
     let min_total = mean_threshold * (n as f64) - 1e-12;
     for (idx, (col_a, col_b)) in headers_a.iter().zip(iter_b).enumerate() {
-        let sc = fuzzy_col_score(col_a.as_ref(), col_b.as_ref());
+        let a = col_a.as_ref();
+        let b = col_b.as_ref();
+        if !a.is_empty() && !b.is_empty() {
+            non_empty_pairs += 1;
+        }
+        let sc = fuzzy_col_score(a, b);
         if sc < min_col_threshold {
             return false;
         }
@@ -1235,7 +1282,7 @@ where
         }
     }
 
-    (score_sum / n as f64) >= mean_threshold
+    non_empty_pairs > 0 && (score_sum / n as f64) >= mean_threshold
 }
 
 /// Fuzzy-compare two normalized header slices using `rapidfuzz` ratio and token-sort ratio.

@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::f64::consts::PI;
+use std::sync::Arc;
 
 use image::{GrayImage, RgbImage};
 
@@ -12,8 +13,8 @@ use crate::cv_ops::{
     ResizeFilter, bilateral_filter_rgb, canny, gaussian_blur_3x3, hough_lines_p, resize_gray,
     rgb_to_gray, warp_affine_rgb_f64,
 };
-use crate::models::{ExtractionConfig, PageImage, PageSourceMode};
-use crate::pdf_loader::gray_to_rgb_image;
+use crate::models::{ExtractionConfig, FullRgbLoader, PageImage, PageSourceMode};
+use crate::pdf_loader::{DEFAULT_MAX_PAGE_PIXELS, gray_to_rgb_image};
 
 const DEFAULT_MAX_SKEW_ANGLE: f32 = 15.0;
 const MIN_SKEW_IMAGE_DIM: u32 = 50;
@@ -104,7 +105,7 @@ pub fn estimate_skew_angle(gray: &GrayImage) -> f32 {
     estimate_skew_angle_with_max(gray, DEFAULT_MAX_SKEW_ANGLE)
 }
 
-fn rotate_deskew_rgb(img: &RgbImage, angle_deg: f32) -> RgbImage {
+fn rotate_deskew_rgb(img: &RgbImage, angle_deg: f32, pixel_budget: u64) -> RgbImage {
     let (w, h) = (f64::from(img.width()), f64::from(img.height()));
     let cx = w / 2.0;
     let cy = h / 2.0;
@@ -114,8 +115,17 @@ fn rotate_deskew_rgb(img: &RgbImage, angle_deg: f32) -> RgbImage {
 
     // Positive `angle_deg` from atan2(dy, dx) means lines slope downward left-to-right,
     // so OpenCV getRotationMatrix2D(+angle) rotates counter-clockwise to level them.
-    let new_w = (h * sin_a.abs() + w * cos_a.abs()).round().max(1.0) as u32;
-    let new_h = (h * cos_a.abs() + w * sin_a.abs()).round().max(1.0) as u32;
+    let exp_w = (h * sin_a.abs() + w * cos_a.abs()).round().max(1.0) as u64;
+    let exp_h = (h * cos_a.abs() + w * sin_a.abs()).round().max(1.0) as u64;
+    let (new_w, new_h) = if pixel_budget > 0 && exp_w.saturating_mul(exp_h) > pixel_budget {
+        // Cap canvas expansion to original (w, h) so high-aspect-ratio scans cannot OOM.
+        (img.width(), img.height())
+    } else {
+        (
+            u32::try_from(exp_w).unwrap_or(img.width()),
+            u32::try_from(exp_h).unwrap_or(img.height()),
+        )
+    };
     let tx = (f64::from(new_w) / 2.0) - (cos_a * cx + sin_a * cy);
     let ty = (f64::from(new_h) / 2.0) - (-sin_a * cx + cos_a * cy);
 
@@ -130,11 +140,28 @@ fn rotate_deskew_rgb(img: &RgbImage, angle_deg: f32) -> RgbImage {
 
 /// Rotate a slightly skewed scan back to horizontal with white border fill, returning `(image, angle)`.
 pub fn deskew_image(img: &RgbImage, max_angle: f32) -> (RgbImage, f32) {
-    if img.width() < MIN_SKEW_IMAGE_DIM
-        || img.height() < MIN_SKEW_IMAGE_DIM
+    deskew_image_with_budget(img, max_angle, Some(DEFAULT_MAX_PAGE_PIXELS))
+}
+
+/// Rotate a slightly skewed scan back to horizontal while respecting an optional `max_pixels` cap.
+///
+/// Passing `None` or `Some(0)` disables the pixel cap (allowing unbounded canvas expansion).
+pub fn deskew_image_with_budget(
+    img: &RgbImage,
+    max_angle: f32,
+    max_pixels: Option<u64>,
+) -> (RgbImage, f32) {
+    let (w, h) = img.dimensions();
+    if w < MIN_SKEW_IMAGE_DIM
+        || h < MIN_SKEW_IMAGE_DIM
         || !max_angle.is_finite()
         || max_angle <= 0.0
     {
+        return (img.clone(), 0.0);
+    }
+
+    let pixel_budget = max_pixels.unwrap_or(0);
+    if pixel_budget > 0 && u64::from(w).saturating_mul(u64::from(h)) > pixel_budget {
         return (img.clone(), 0.0);
     }
 
@@ -143,11 +170,14 @@ pub fn deskew_image(img: &RgbImage, max_angle: f32) -> (RgbImage, f32) {
     if angle == 0.0 {
         return (img.clone(), 0.0);
     }
-    (rotate_deskew_rgb(img, angle), angle)
+    (rotate_deskew_rgb(img, angle, pixel_budget), angle)
 }
 
 /// Apply edge-preserving bilateral denoising suitable for noisy scans.
 pub fn denoise_image(img: &RgbImage) -> RgbImage {
+    if img.width() == 0 || img.height() == 0 {
+        return img.clone();
+    }
     bilateral_filter_rgb(img, 5, 35.0, 35.0)
 }
 
@@ -173,18 +203,23 @@ pub fn preprocess_page(page: PageImage, config: &ExtractionConfig) -> PageImage 
     }
 
     if should_deskew {
-        let gray_for_skew = match cached_gray {
-            Some(g) if g.dimensions() == img.dimensions() => g,
-            _ => rgb_to_gray(&img),
-        };
-        let estimated = estimate_skew_angle_with_max(&gray_for_skew, DEFAULT_MAX_SKEW_ANGLE);
-        if estimated != 0.0 {
-            img = rotate_deskew_rgb(&img, estimated);
-            skew_angle = estimated;
-            rotated_now = true;
-            cached_gray = None;
-        } else {
-            cached_gray = Some(gray_for_skew);
+        let pixel_budget = config.max_page_pixels.unwrap_or(0);
+        let within_budget = pixel_budget == 0
+            || u64::from(img.width()).saturating_mul(u64::from(img.height())) <= pixel_budget;
+        if within_budget {
+            let gray_for_skew = match cached_gray {
+                Some(g) if g.dimensions() == img.dimensions() => g,
+                _ => rgb_to_gray(&img),
+            };
+            let estimated = estimate_skew_angle_with_max(&gray_for_skew, DEFAULT_MAX_SKEW_ANGLE);
+            if estimated != 0.0 {
+                img = rotate_deskew_rgb(&img, estimated, pixel_budget);
+                skew_angle = estimated;
+                rotated_now = true;
+                cached_gray = None;
+            } else {
+                cached_gray = Some(gray_for_skew);
+            }
         }
     }
 
@@ -200,6 +235,14 @@ pub fn preprocess_page(page: PageImage, config: &ExtractionConfig) -> PageImage 
         g.dimensions()
     } else {
         (page.width, page.height)
+    };
+    let ensure_full_rgb: Option<FullRgbLoader> = if rotated_now {
+        None
+    } else if config.denoise {
+        page.ensure_full_rgb
+            .map(|orig| -> FullRgbLoader { Arc::new(move || Ok(denoise_image(&orig()?))) })
+    } else {
+        page.ensure_full_rgb
     };
 
     PageImage {
@@ -220,11 +263,7 @@ pub fn preprocess_page(page: PageImage, config: &ExtractionConfig) -> PageImage 
         has_raster_scan: page.has_raster_scan,
         gray: cached_gray,
         render_dpi: page.render_dpi,
-        ensure_full_rgb: if rotated_now {
-            None
-        } else {
-            page.ensure_full_rgb
-        },
+        ensure_full_rgb,
     }
 }
 

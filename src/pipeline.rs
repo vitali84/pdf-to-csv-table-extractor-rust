@@ -35,9 +35,13 @@ use crate::models::{
     MergeMode, OcrToken, PageImage, PageSourceMode, PdfMode, TableGroup, TextSourceMode,
 };
 use crate::ocr::{
-    AutoLangOptions, AutoLangState, OcrDetQuad, OcrEngineOptions, OcrRecLine, RapidOcrEngine,
-    get_shared_ocr_engine_with_options, is_uk_be_ocr_context,
-    recognize_crops_rec_only_offline_with_cancel,
+    AutoLangOptions, AutoLangState, ORIENT_180_MIN_MARGIN, ORIENT_180_MIN_SCORE,
+    ORIENT_CORE_SHORTCIRCUIT_CHARS, ORIENT_CORE_SHORTCIRCUIT_CONF, ORIENT_CORE_SHORTCIRCUIT_MARGIN,
+    ORIENT_HIGH_CONF_SHORTCIRCUIT, ORIENT_SIDEWAYS_MIN_SCORE, ORIENT_SKIP_EXTRA_CONF,
+    ORIENT_SKIP_EXTRA_MARGIN, OcrDetQuad, OcrEngineOptions, OcrRecLine, Orientation180Probe,
+    RapidOcrEngine, evaluate_candidate_native_lines, get_shared_ocr_engine_with_options,
+    is_core_probe_script, is_uk_be_ocr_context, prioritize_probe_script,
+    recognize_crops_rec_only_offline_with_cancel, weighted_rec_score,
 };
 use crate::pdf_loader::{InputSource, gray_to_rgb_image, open_input_pages_for_pipeline};
 use crate::preprocess::{
@@ -67,10 +71,6 @@ const BLANK_PAGE_MAX_GLYPH_COMPONENTS: usize = 5;
 
 const ORIENT_MAX_CROPS: usize = 12;
 const ORIENT_ASPECT_RATIO: f32 = 1.35;
-const ORIENT_HIGH_CONF_SHORTCIRCUIT: f32 = 0.82;
-const ORIENT_180_MIN_SCORE: f32 = 0.75;
-const ORIENT_180_MIN_MARGIN: f32 = 0.10;
-const ORIENT_SIDEWAYS_MIN_SCORE: f32 = 0.45;
 const ORI_ROTATE_HIGH_CONF_THRESHOLD: f32 = 0.85;
 
 const LAYOUT_ROI_MIN_PAD_PX: u32 = 12;
@@ -327,7 +327,7 @@ where
 
     warnings.extend(opened.take_warnings());
 
-    if ctx.initial_resolved_lang.is_none() && acc.ocr_pages > 0 {
+    if ctx.initial_resolved_lang.is_none() && !acc.ocr_page_set.is_empty() {
         let fallback_lang =
             resolve_ocr_language_by_name(Some(&config.ocr_lang), config.lang_dir.as_deref())?;
         warnings.extend(fallback_lang.warnings);
@@ -378,10 +378,13 @@ where
         default_formula_guard: config.formula_guard,
         default_csv_delimiter: config.csv_delimiter,
         default_normalize_numbers: config.normalize_numbers,
-        native_text_pages: acc.native_text_pages,
-        ocr_pages: acc.ocr_pages,
-        layout_pages: acc.layout_pages,
-        ocr_invoked_pages: acc.ocr_invoked_pages,
+        native_text_pages: acc
+            .native_text_page_set
+            .difference(&acc.ocr_page_set)
+            .count(),
+        ocr_pages: acc.ocr_page_set.len(),
+        layout_pages: acc.layout_page_set.len(),
+        ocr_invoked_pages: acc.ocr_invoked_page_set.len(),
         ocr_token_count: acc.ocr_token_count,
         zero_table_fallback_pages: acc.zero_table_fallback_pages,
         borderless_prose_rejected: acc.borderless_prose_rejected,
@@ -424,9 +427,10 @@ pub(crate) fn resolve_effective_workers(
         return 1;
     }
     if accelerator.use_gpu()
-        && (config.workers == 0
-            || ocr_candidate_count > 0
-            || config.text_source != TextSourceMode::Native)
+        && (ocr_candidate_count > 0
+            || config.text_source != TextSourceMode::Native
+            || config.layout == LayoutMode::Always
+            || config.borderless_tables)
     {
         return 1;
     }
@@ -639,11 +643,11 @@ struct ResultAccumulator {
     processed_pages: BTreeSet<usize>,
     raw_tables: Vec<ExtractedTable>,
     rotated_pages: BTreeMap<usize, i32>,
-    native_text_pages: usize,
-    ocr_pages: usize,
+    native_text_page_set: BTreeSet<usize>,
+    ocr_page_set: BTreeSet<usize>,
     ocr_tables_count: usize,
-    layout_pages: usize,
-    ocr_invoked_pages: usize,
+    layout_page_set: BTreeSet<usize>,
+    ocr_invoked_page_set: BTreeSet<usize>,
     ocr_token_count: usize,
     zero_table_fallback_pages: usize,
     borderless_prose_rejected: usize,
@@ -667,11 +671,11 @@ impl ResultAccumulator {
             processed_pages: BTreeSet::new(),
             raw_tables: Vec::new(),
             rotated_pages: BTreeMap::new(),
-            native_text_pages: 0,
-            ocr_pages: 0,
+            native_text_page_set: BTreeSet::new(),
+            ocr_page_set: BTreeSet::new(),
             ocr_tables_count: 0,
-            layout_pages: 0,
-            ocr_invoked_pages: 0,
+            layout_page_set: BTreeSet::new(),
+            ocr_invoked_page_set: BTreeSet::new(),
             ocr_token_count: 0,
             zero_table_fallback_pages: 0,
             borderless_prose_rejected: 0,
@@ -690,15 +694,17 @@ impl ResultAccumulator {
     fn record_ordered(&mut self, mut outcome: PageOutcome) -> Result<()> {
         self.processed_pages.insert(outcome.page_number);
         if outcome.used_native {
-            self.native_text_pages += 1;
+            self.native_text_page_set.insert(outcome.page_number);
         } else {
-            self.ocr_pages += 1;
+            self.ocr_page_set.insert(outcome.page_number);
             self.ocr_tables_count += outcome.tables.len();
         }
         if outcome.layout_used {
-            self.layout_pages += 1;
+            self.layout_page_set.insert(outcome.page_number);
         }
-        self.ocr_invoked_pages += usize::from(outcome.diagnostics.ocr_invoked);
+        if outcome.diagnostics.ocr_invoked {
+            self.ocr_invoked_page_set.insert(outcome.page_number);
+        }
         self.ocr_token_count += outcome.diagnostics.ocr_token_count;
         self.zero_table_fallback_pages += usize::from(outcome.diagnostics.zero_table_fallback);
         self.borderless_prose_rejected += outcome.diagnostics.borderless_prose_rejected;
@@ -1518,99 +1524,216 @@ fn process_page_with_ops<O: PageFlowOps>(
             );
         }
 
-        let mut probe_rot = if config.auto_rotate
-            && ((!ori_confident && work_page.rotation_angle == 0) || ori_needs_verify)
-        {
-            Some(None)
-        } else {
-            None
-        };
-        let rot_auto = if rotated_initially {
+        let orig_input = orig_hybrid.take().map(
+            |(orig_page, orig_layout, orig_grids, orig_use_native, _orig_pre_diag)| {
+                OrigFallbackInput {
+                    page_raw: orig_page,
+                    preprocess: false,
+                    gray: None,
+                    layout: Some(orig_layout),
+                    grids: Some(orig_grids),
+                    use_native: orig_use_native,
+                    allow_zero_table_fallback: !has_native_populated_table,
+                }
+            },
+        );
+        let work_gray = get_page_gray(&work_page).into_owned();
+        return extract_oriented_layout_and_fallback_with_ops(
+            work_page,
+            work_gray,
+            ctx,
+            layout_res,
+            bordered_grids,
+            use_native_layer,
+            allow_ocr,
+            ori_confident,
+            ori_needs_verify,
+            rotated_initially,
+            !has_native_populated_table,
+            layout_used,
+            keep_debug,
+            diag,
+            orig_input,
+            scratch,
+            ops,
+        );
+    }
+
+    // Category 4: Scanned PDF / Image / Forced OCR.
+    extract_scanned_with_layout_with_ops(page, ctx, allow_ocr, false, keep_debug, scratch, ops)
+}
+
+struct OrigFallbackInput {
+    page_raw: PageImage,
+    preprocess: bool,
+    gray: Option<GrayImage>,
+    layout: Option<PageLayoutResult>,
+    grids: Option<Vec<DetectedGrid>>,
+    use_native: bool,
+    allow_zero_table_fallback: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_oriented_layout_and_fallback_with_ops<O: PageFlowOps>(
+    work_page: PageImage,
+    work_gray: GrayImage,
+    ctx: &PipelineContext<'_>,
+    layout_res: PageLayoutResult,
+    bordered_grids: Vec<DetectedGrid>,
+    use_native_layer: bool,
+    allow_ocr: bool,
+    ori_confident: bool,
+    ori_needs_verify: bool,
+    rotated_initially: bool,
+    allow_zero_table_fallback: bool,
+    layout_used: bool,
+    keep_debug: bool,
+    mut diag: PageDiagnostics,
+    orig: Option<OrigFallbackInput>,
+    scratch: &mut BorderedScratch,
+    ops: &O,
+) -> Result<PageOutcome> {
+    let page_number = work_page.page_number;
+    let image_index = work_page.image_index;
+    let config = ctx.config;
+
+    let mut probe_rot = if config.auto_rotate
+        && ((!ori_confident && work_page.rotation_angle == 0) || ori_needs_verify)
+    {
+        Some(None)
+    } else {
+        None
+    };
+    let rot_auto = if rotated_initially {
+        AutoLangState::clone_tentative(ctx.auto_state.as_ref())
+    } else {
+        ctx.auto_state.clone()
+    };
+    let mut tentative_auto = rot_auto.clone();
+    let rot_ctx = ctx.with_auto_state(rot_auto);
+    let (mut extracted, mut any_ocr_ran, detected_rot) = ops.extract_regions(
+        &work_page,
+        &work_gray,
+        &rot_ctx,
+        &layout_res,
+        &bordered_grids,
+        use_native_layer,
+        allow_ocr,
+        probe_rot.as_mut(),
+        &mut diag,
+        scratch,
+    )?;
+
+    let mut probe_ran_fallback = false;
+    let mut probe_fallback_override: Option<(Option<i32>, Option<RgbImage>)> = None;
+    if let Some(rot_cw) = detected_rot {
+        let probe_can_fallback =
+            rotated_initially && (work_page.rotation_angle + rot_cw).rem_euclid(360) != 0;
+        let probe_auto = if probe_can_fallback {
             AutoLangState::clone_tentative(ctx.auto_state.as_ref())
         } else {
             ctx.auto_state.clone()
         };
-        let mut tentative_auto = rot_auto.clone();
-        let rot_ctx = ctx.with_auto_state(rot_auto);
-        let (mut extracted, any_ocr_ran, detected_rot) = {
-            let gray = get_page_gray(&work_page);
-            ops.extract_regions(
-                &work_page,
-                gray.as_ref(),
-                &rot_ctx,
-                &layout_res,
-                &bordered_grids,
-                use_native_layer,
-                allow_ocr,
-                probe_rot.as_mut(),
-                &mut diag,
-                scratch,
-            )?
-        };
-        let (fallback_rotated_angle, fallback_debug_image) = if let Some(rot_cw) = detected_rot {
-            let probe_can_fallback =
-                rotated_initially && (work_page.rotation_angle + rot_cw).rem_euclid(360) != 0;
-            let probe_auto = if probe_can_fallback {
-                AutoLangState::clone_tentative(ctx.auto_state.as_ref())
-            } else {
-                ctx.auto_state.clone()
-            };
-            let probe_ctx = ctx.with_auto_state(probe_auto.clone());
-            let probe_outcome = finish_after_probe_rotation_with_ops(
-                work_page, rot_cw, &probe_ctx, keep_debug, scratch, ops,
-            )?;
-            if !probe_outcome.tables.is_empty() || !probe_can_fallback {
-                AutoLangState::commit_tentative(ctx.auto_state.as_ref(), probe_auto.as_ref());
-                return Ok(probe_outcome);
-            }
-            tentative_auto = probe_auto;
-            extracted.clear();
-            diag = probe_outcome.diagnostics;
-            (probe_outcome.rotated_angle, probe_outcome.debug_image)
-        } else {
-            let rotated_angle = matches!(work_page.rotation_angle, 90 | 180 | 270)
-                .then_some(work_page.rotation_angle);
-            (rotated_angle, keep_debug.then_some(work_page.image))
-        };
-
-        if !extracted.is_empty() {
-            AutoLangState::commit_tentative(ctx.auto_state.as_ref(), tentative_auto.as_ref());
-            let used_native = !allow_ocr || (use_native_layer && !any_ocr_ran);
-            return Ok(PageOutcome {
-                page_number,
-                image_index,
-                tables: extracted,
-                used_native,
-                layout_used,
-                rotated_angle: fallback_rotated_angle,
-                debug_image: fallback_debug_image,
-                diagnostics: diag,
-            });
+        let probe_ctx = ctx.with_auto_state(probe_auto.clone());
+        let probe_outcome = finish_after_probe_rotation_with_ops(
+            work_page.clone(),
+            rot_cw,
+            &probe_ctx,
+            allow_ocr,
+            keep_debug,
+            scratch,
+            ops,
+        )?;
+        if !probe_outcome.tables.is_empty() || !probe_can_fallback {
+            AutoLangState::commit_tentative(ctx.auto_state.as_ref(), probe_auto.as_ref());
+            return Ok(probe_outcome);
         }
+        probe_ran_fallback = true;
+        tentative_auto = probe_auto;
+        extracted.clear();
+        any_ocr_ran = true;
+        diag = probe_outcome.diagnostics;
+        probe_fallback_override = Some((probe_outcome.rotated_angle, probe_outcome.debug_image));
+    }
 
-        if rotated_initially
-            && extracted.is_empty()
-            && let Some((orig_page, orig_layout, orig_grids, orig_use_native, orig_pre_diag)) =
-                orig_hybrid.take()
-        {
-            ctx.check_cancelled()?;
-            let rot_diag_snapshot = diag;
-            diag = orig_pre_diag;
-            let orig_gray = get_page_gray(&orig_page);
+    if !extracted.is_empty() {
+        AutoLangState::commit_tentative(ctx.auto_state.as_ref(), tentative_auto.as_ref());
+        let used_native = !allow_ocr || (use_native_layer && !any_ocr_ran);
+        let (rotated_angle, debug_image) = probe_fallback_override.unwrap_or_else(|| {
+            (
+                matches!(work_page.rotation_angle, 90 | 180 | 270)
+                    .then_some(work_page.rotation_angle),
+                keep_debug.then_some(work_page.image),
+            )
+        });
+        return Ok(PageOutcome {
+            page_number,
+            image_index,
+            tables: extracted,
+            used_native,
+            layout_used,
+            rotated_angle,
+            debug_image,
+            diagnostics: diag,
+        });
+    }
+
+    // If `doc_ori` rotated the page and layout/extraction yielded 0 tables, verify the
+    // original upright 0° page first before running zero-table borderless OCR fallback
+    // (avoids wasting OCR on a sideways misrotation when upright 0° has a clean table).
+    if rotated_initially
+        && extracted.is_empty()
+        && let Some(orig_in) = orig
+    {
+        ctx.check_cancelled()?;
+        let mut rot_diag_snapshot = diag.clone();
+        diag.reset();
+        let orig_auto = AutoLangState::clone_tentative(ctx.auto_state.as_ref());
+        let orig_ctx = ctx.with_auto_state(orig_auto.clone());
+
+        let orig_page = if orig_in.preprocess {
+            preprocess_page(orig_in.page_raw, config)
+        } else {
+            orig_in.page_raw
+        };
+        let eff_orig_gray = orig_in
+            .gray
+            .unwrap_or_else(|| get_page_gray(&orig_page).into_owned());
+        let mut eff_orig_layout = orig_in.layout;
+        let orig_is_blank = is_blank_page_gray(&eff_orig_gray);
+        let mut orig_ocr = false;
+        if eff_orig_layout.is_some() || !orig_is_blank {
+            let layout_ref = match eff_orig_layout {
+                Some(ref layout) => {
+                    diag.record_layout_labels(layout);
+                    layout
+                }
+                None => {
+                    ctx.check_cancelled()?;
+                    let detected = ops.detect_layout(&orig_page.image, &orig_ctx)?;
+                    diag.record_layout_labels(&detected);
+                    eff_orig_layout.insert(detected)
+                }
+            };
+            let eff_orig_grids = orig_in.grids.unwrap_or_else(|| {
+                detect_bordered_tables_with_scratch(&eff_orig_gray, 1, 2, scratch)
+            });
             let (orig_extracted, orig_any_ocr, _) = ops.extract_regions(
                 &orig_page,
-                orig_gray.as_ref(),
-                ctx,
-                &orig_layout,
-                &orig_grids,
-                orig_use_native,
+                &eff_orig_gray,
+                &orig_ctx,
+                layout_ref,
+                &eff_orig_grids,
+                orig_in.use_native,
                 allow_ocr,
                 None,
                 &mut diag,
                 scratch,
             )?;
+            orig_ocr = orig_any_ocr;
             if !orig_extracted.is_empty() {
-                let used_native = !allow_ocr || (orig_use_native && !orig_any_ocr);
+                AutoLangState::commit_tentative(ctx.auto_state.as_ref(), orig_auto.as_ref());
+                let used_native = !allow_ocr || (orig_in.use_native && !orig_ocr);
                 return Ok(PageOutcome {
                     page_number,
                     image_index,
@@ -1622,27 +1745,159 @@ fn process_page_with_ops<O: PageFlowOps>(
                     diagnostics: diag,
                 });
             }
-            if !orig_any_ocr {
-                diag = rot_diag_snapshot;
+        }
+
+        let mut orig_diag_snapshot = diag.clone();
+        if !probe_ran_fallback
+            && allow_zero_table_fallback
+            && allow_ocr
+            && config.borderless_tables
+            && layout_res.tables.is_empty()
+        {
+            diag = rot_diag_snapshot.clone();
+            let rot_fb_ctx = ctx.with_auto_state(tentative_auto.clone());
+            let rot_fallback = extract_zero_table_borderless_fallback_with_ops(
+                &work_page,
+                &work_gray,
+                &rot_fb_ctx,
+                &layout_res,
+                &mut diag,
+                &PageFlowOcrAdapter(ops),
+            )?;
+            if !rot_fallback.is_empty() {
                 AutoLangState::commit_tentative(ctx.auto_state.as_ref(), tentative_auto.as_ref());
+                let rotated_angle = matches!(work_page.rotation_angle, 90 | 180 | 270)
+                    .then_some(work_page.rotation_angle);
+                return Ok(PageOutcome {
+                    page_number,
+                    image_index,
+                    tables: rot_fallback,
+                    used_native: false,
+                    layout_used,
+                    rotated_angle,
+                    debug_image: keep_debug.then_some(work_page.image),
+                    diagnostics: diag,
+                });
+            }
+            rot_diag_snapshot = diag.clone();
+        }
+
+        if let Some(ref orig_layout) = eff_orig_layout
+            && !orig_is_blank
+            && orig_in.allow_zero_table_fallback
+            && allow_ocr
+            && config.borderless_tables
+            && orig_layout.tables.is_empty()
+        {
+            diag = orig_diag_snapshot.clone();
+            let orig_fallback = extract_zero_table_borderless_fallback_with_ops(
+                &orig_page,
+                &eff_orig_gray,
+                &orig_ctx,
+                orig_layout,
+                &mut diag,
+                &PageFlowOcrAdapter(ops),
+            )?;
+            orig_diag_snapshot = diag.clone();
+            orig_ocr |= orig_diag_snapshot.ocr_invoked;
+            if !orig_fallback.is_empty() {
+                AutoLangState::commit_tentative(ctx.auto_state.as_ref(), orig_auto.as_ref());
+                return Ok(PageOutcome {
+                    page_number,
+                    image_index,
+                    tables: orig_fallback,
+                    used_native: false,
+                    layout_used,
+                    rotated_angle: None,
+                    debug_image: keep_debug.then_some(orig_page.image),
+                    diagnostics: diag,
+                });
             }
         }
 
-        let used_native = !allow_ocr || (use_native_layer && !any_ocr_ran);
+        if !orig_ocr {
+            diag = rot_diag_snapshot;
+            AutoLangState::commit_tentative(ctx.auto_state.as_ref(), tentative_auto.as_ref());
+            let used_native = !allow_ocr || (use_native_layer && !any_ocr_ran && !diag.ocr_invoked);
+            let (rotated_angle, debug_image) = probe_fallback_override.unwrap_or_else(|| {
+                (
+                    matches!(work_page.rotation_angle, 90 | 180 | 270)
+                        .then_some(work_page.rotation_angle),
+                    keep_debug.then_some(work_page.image),
+                )
+            });
+            return Ok(PageOutcome {
+                page_number,
+                image_index,
+                tables: extracted,
+                used_native,
+                layout_used,
+                rotated_angle,
+                debug_image,
+                diagnostics: diag,
+            });
+        }
+
+        AutoLangState::commit_tentative(ctx.auto_state.as_ref(), orig_auto.as_ref());
+        diag = orig_diag_snapshot;
+        let used_native = !allow_ocr || (orig_in.use_native && !orig_ocr);
         return Ok(PageOutcome {
             page_number,
             image_index,
             tables: extracted,
             used_native,
             layout_used,
-            rotated_angle: fallback_rotated_angle,
-            debug_image: fallback_debug_image,
+            rotated_angle: None,
+            debug_image: keep_debug.then_some(orig_page.image),
             diagnostics: diag,
         });
     }
 
-    // Category 4: Scanned PDF / Image / Forced OCR.
-    extract_scanned_with_layout_with_ops(page, ctx, allow_ocr, false, keep_debug, scratch, ops)
+    if allow_zero_table_fallback
+        && allow_ocr
+        && config.borderless_tables
+        && layout_res.tables.is_empty()
+    {
+        let fb_ctx = ctx.with_auto_state(tentative_auto.clone());
+        let fallback_extracted = extract_zero_table_borderless_fallback_with_ops(
+            &work_page,
+            &work_gray,
+            &fb_ctx,
+            &layout_res,
+            &mut diag,
+            &PageFlowOcrAdapter(ops),
+        )?;
+        if !fallback_extracted.is_empty() {
+            AutoLangState::commit_tentative(ctx.auto_state.as_ref(), tentative_auto.as_ref());
+            let rotated_angle = matches!(work_page.rotation_angle, 90 | 180 | 270)
+                .then_some(work_page.rotation_angle);
+            return Ok(PageOutcome {
+                page_number,
+                image_index,
+                tables: fallback_extracted,
+                used_native: false,
+                layout_used,
+                rotated_angle,
+                debug_image: keep_debug.then_some(work_page.image),
+                diagnostics: diag,
+            });
+        }
+        any_ocr_ran |= diag.ocr_invoked;
+    }
+
+    let used_native = !allow_ocr || (use_native_layer && !any_ocr_ran);
+    let rotated_angle =
+        matches!(work_page.rotation_angle, 90 | 180 | 270).then_some(work_page.rotation_angle);
+    Ok(PageOutcome {
+        page_number,
+        image_index,
+        tables: extracted,
+        used_native,
+        layout_used,
+        rotated_angle,
+        debug_image: keep_debug.then_some(work_page.image),
+        diagnostics: diag,
+    })
 }
 
 fn extract_scanned_with_layout_with_ops<O: PageFlowOps>(
@@ -1666,9 +1921,27 @@ fn extract_scanned_with_layout_with_ops<O: PageFlowOps>(
             page_number,
             image_index,
             tables: Vec::new(),
-            used_native: false,
+            used_native: !allow_ocr,
             layout_used: false,
             rotated_angle: None,
+            debug_image: keep_debug.then_some(work_page.image),
+            diagnostics: diag,
+        });
+    }
+
+    if !allow_ocr {
+        if !already_preprocessed {
+            work_page = preprocess_page(work_page, config);
+        }
+        let rotated_angle =
+            matches!(work_page.rotation_angle, 90 | 180 | 270).then_some(work_page.rotation_angle);
+        return Ok(PageOutcome {
+            page_number,
+            image_index,
+            tables: Vec::new(),
+            used_native: true,
+            layout_used: false,
+            rotated_angle,
             debug_image: keep_debug.then_some(work_page.image),
             diagnostics: diag,
         });
@@ -1746,271 +2019,41 @@ fn extract_scanned_with_layout_with_ops<O: PageFlowOps>(
         );
     }
 
-    let mut probe_rot = if config.auto_rotate
-        && ((!ori_confident && work_page.rotation_angle == 0) || ori_needs_verify)
-    {
-        Some(None)
-    } else {
-        None
-    };
-    let rot_auto = if rotated_initially {
-        AutoLangState::clone_tentative(ctx.auto_state.as_ref())
-    } else {
-        ctx.auto_state.clone()
-    };
-    let mut tentative_auto = rot_auto.clone();
-    let rot_ctx = ctx.with_auto_state(rot_auto);
-    let (mut extracted, _, detected_rot) = ops.extract_regions(
-        &work_page,
-        &work_gray,
-        &rot_ctx,
-        &layout_res,
-        &bordered_grids,
+    let orig_input = orig_page_raw.take().map(|page_raw| OrigFallbackInput {
+        page_raw,
+        preprocess: !already_preprocessed,
+        gray: None,
+        layout: None,
+        grids: None,
+        use_native: false,
+        allow_zero_table_fallback: true,
+    });
+    extract_oriented_layout_and_fallback_with_ops(
+        work_page,
+        work_gray,
+        ctx,
+        layout_res,
+        bordered_grids,
         false,
         allow_ocr,
-        probe_rot.as_mut(),
-        &mut diag,
+        ori_confident,
+        ori_needs_verify,
+        rotated_initially,
+        true,
+        true,
+        keep_debug,
+        diag,
+        orig_input,
         scratch,
-    )?;
-
-    let mut probe_fallback_override: Option<(Option<i32>, Option<RgbImage>)> = None;
-    if let Some(rot_cw) = detected_rot {
-        let probe_can_fallback =
-            rotated_initially && (work_page.rotation_angle + rot_cw).rem_euclid(360) != 0;
-        if !probe_can_fallback {
-            let probe_ctx = ctx.with_auto_state(ctx.auto_state.clone());
-            let probe_outcome = finish_after_probe_rotation_with_ops(
-                work_page, rot_cw, &probe_ctx, keep_debug, scratch, ops,
-            )?;
-            return Ok(probe_outcome);
-        }
-        let probe_auto = AutoLangState::clone_tentative(ctx.auto_state.as_ref());
-        let probe_ctx = ctx.with_auto_state(probe_auto.clone());
-        let probe_outcome = finish_after_probe_rotation_with_ops(
-            work_page.clone(),
-            rot_cw,
-            &probe_ctx,
-            keep_debug,
-            scratch,
-            ops,
-        )?;
-        if !probe_outcome.tables.is_empty() {
-            AutoLangState::commit_tentative(ctx.auto_state.as_ref(), probe_auto.as_ref());
-            return Ok(probe_outcome);
-        }
-        tentative_auto = probe_auto;
-        extracted.clear();
-        diag = probe_outcome.diagnostics;
-        probe_fallback_override = Some((probe_outcome.rotated_angle, probe_outcome.debug_image));
-    }
-
-    if !extracted.is_empty() {
-        AutoLangState::commit_tentative(ctx.auto_state.as_ref(), tentative_auto.as_ref());
-        let (rotated_angle, debug_image) = probe_fallback_override.unwrap_or_else(|| {
-            (
-                matches!(work_page.rotation_angle, 90 | 180 | 270)
-                    .then_some(work_page.rotation_angle),
-                keep_debug.then_some(work_page.image),
-            )
-        });
-        return Ok(PageOutcome {
-            page_number,
-            image_index,
-            tables: extracted,
-            used_native: false,
-            layout_used: true,
-            rotated_angle,
-            debug_image,
-            diagnostics: diag,
-        });
-    }
-
-    // If `doc_ori` rotated the page and layout/extraction yielded 0 tables, verify the
-    // original upright 0° page first before running zero-table borderless OCR fallback
-    // (avoids wasting OCR on a sideways misrotation when upright 0° has a clean table).
-    if rotated_initially
-        && extracted.is_empty()
-        && let Some(orig_raw) = orig_page_raw.take()
-    {
-        ctx.check_cancelled()?;
-        let mut rot_diag_snapshot = diag.clone();
-        diag.reset();
-        let orig_page = if !already_preprocessed {
-            preprocess_page(orig_raw, config)
-        } else {
-            orig_raw
-        };
-        let orig_gray = get_page_gray(&orig_page).into_owned();
-        let mut orig_layout_opt: Option<PageLayoutResult> = None;
-        let mut orig_ocr = false;
-        if !is_blank_page_gray(&orig_gray) {
-            ctx.check_cancelled()?;
-            let orig_layout = ops.detect_layout(&orig_page.image, ctx)?;
-            diag.record_layout_labels(&orig_layout);
-            let orig_grids = detect_bordered_tables_with_scratch(&orig_gray, 1, 2, scratch);
-            let (orig_extracted, orig_any_ocr, _) = ops.extract_regions(
-                &orig_page,
-                &orig_gray,
-                ctx,
-                &orig_layout,
-                &orig_grids,
-                false,
-                allow_ocr,
-                None,
-                &mut diag,
-                scratch,
-            )?;
-            orig_ocr = orig_any_ocr;
-            if !orig_extracted.is_empty() {
-                return Ok(PageOutcome {
-                    page_number,
-                    image_index,
-                    tables: orig_extracted,
-                    used_native: false,
-                    layout_used: true,
-                    rotated_angle: None,
-                    debug_image: keep_debug.then_some(orig_page.image),
-                    diagnostics: diag,
-                });
-            }
-            orig_layout_opt = Some(orig_layout);
-        }
-
-        let mut orig_diag_snapshot = diag.clone();
-        if probe_fallback_override.is_none()
-            && allow_ocr
-            && config.borderless_tables
-            && layout_res.tables.is_empty()
-        {
-            diag = rot_diag_snapshot.clone();
-            let rot_fb_ctx = ctx.with_auto_state(tentative_auto.clone());
-            let rot_fallback = extract_zero_table_borderless_fallback_with_ops(
-                &work_page,
-                &work_gray,
-                &rot_fb_ctx,
-                &layout_res,
-                &mut diag,
-                &PageFlowOcrAdapter(ops),
-            )?;
-            if !rot_fallback.is_empty() {
-                AutoLangState::commit_tentative(ctx.auto_state.as_ref(), tentative_auto.as_ref());
-                let rotated_angle = matches!(work_page.rotation_angle, 90 | 180 | 270)
-                    .then_some(work_page.rotation_angle);
-                return Ok(PageOutcome {
-                    page_number,
-                    image_index,
-                    tables: rot_fallback,
-                    used_native: false,
-                    layout_used: true,
-                    rotated_angle,
-                    debug_image: keep_debug.then_some(work_page.image),
-                    diagnostics: diag,
-                });
-            }
-            rot_diag_snapshot = diag.clone();
-        }
-
-        if let Some(ref orig_layout) = orig_layout_opt
-            && allow_ocr
-            && config.borderless_tables
-            && orig_layout.tables.is_empty()
-        {
-            diag = orig_diag_snapshot.clone();
-            let orig_fallback = extract_zero_table_borderless_fallback_with_ops(
-                &orig_page,
-                &orig_gray,
-                ctx,
-                orig_layout,
-                &mut diag,
-                &PageFlowOcrAdapter(ops),
-            )?;
-            orig_ocr |= diag.ocr_invoked;
-            if !orig_fallback.is_empty() {
-                return Ok(PageOutcome {
-                    page_number,
-                    image_index,
-                    tables: orig_fallback,
-                    used_native: false,
-                    layout_used: true,
-                    rotated_angle: None,
-                    debug_image: keep_debug.then_some(orig_page.image),
-                    diagnostics: diag,
-                });
-            }
-            orig_diag_snapshot = diag.clone();
-        }
-
-        let (rotated_angle, debug_image) = if !orig_ocr {
-            diag = rot_diag_snapshot;
-            AutoLangState::commit_tentative(ctx.auto_state.as_ref(), tentative_auto.as_ref());
-            probe_fallback_override.unwrap_or_else(|| {
-                (
-                    matches!(work_page.rotation_angle, 90 | 180 | 270)
-                        .then_some(work_page.rotation_angle),
-                    keep_debug.then_some(work_page.image),
-                )
-            })
-        } else {
-            diag = orig_diag_snapshot;
-            (None, keep_debug.then_some(orig_page.image))
-        };
-        return Ok(PageOutcome {
-            page_number,
-            image_index,
-            tables: extracted,
-            used_native: false,
-            layout_used: true,
-            rotated_angle,
-            debug_image,
-            diagnostics: diag,
-        });
-    }
-
-    if allow_ocr && config.borderless_tables && layout_res.tables.is_empty() {
-        let fb_ctx = ctx.with_auto_state(tentative_auto.clone());
-        let fallback_extracted = extract_zero_table_borderless_fallback_with_ops(
-            &work_page,
-            &work_gray,
-            &fb_ctx,
-            &layout_res,
-            &mut diag,
-            &PageFlowOcrAdapter(ops),
-        )?;
-        if !fallback_extracted.is_empty() {
-            AutoLangState::commit_tentative(ctx.auto_state.as_ref(), tentative_auto.as_ref());
-            let rotated_angle = matches!(work_page.rotation_angle, 90 | 180 | 270)
-                .then_some(work_page.rotation_angle);
-            return Ok(PageOutcome {
-                page_number,
-                image_index,
-                tables: fallback_extracted,
-                used_native: false,
-                layout_used: true,
-                rotated_angle,
-                debug_image: keep_debug.then_some(work_page.image),
-                diagnostics: diag,
-            });
-        }
-    }
-
-    let rotated_angle =
-        matches!(work_page.rotation_angle, 90 | 180 | 270).then_some(work_page.rotation_angle);
-    Ok(PageOutcome {
-        page_number,
-        image_index,
-        tables: extracted,
-        used_native: false,
-        layout_used: true,
-        rotated_angle,
-        debug_image: keep_debug.then_some(work_page.image),
-        diagnostics: diag,
-    })
+        ops,
+    )
 }
 
 fn finish_after_probe_rotation_with_ops<O: PageFlowOps>(
     work_page: PageImage,
     rot_cw: i32,
     ctx: &PipelineContext<'_>,
+    allow_ocr: bool,
     keep_debug: bool,
     scratch: &mut BorderedScratch,
     ops: &O,
@@ -2024,7 +2067,6 @@ fn finish_after_probe_rotation_with_ops<O: PageFlowOps>(
     let rot_layout = ops.detect_layout(&rot_page.image, ctx)?;
     diag.record_layout_labels(&rot_layout);
     let rot_grids = detect_bordered_tables_with_scratch(&rot_gray, 1, 2, scratch);
-    let allow_ocr = config.text_source != TextSourceMode::Native;
     let (mut extracted, _, _) = ops.extract_regions(
         &rot_page,
         &rot_gray,
@@ -2054,7 +2096,7 @@ fn finish_after_probe_rotation_with_ops<O: PageFlowOps>(
         page_number: rot_page.page_number,
         image_index: rot_page.image_index,
         tables: extracted,
-        used_native: config.text_source == TextSourceMode::Native,
+        used_native: !allow_ocr,
         layout_used: true,
         rotated_angle,
         debug_image: keep_debug.then_some(rot_page.image),
@@ -2118,79 +2160,80 @@ fn run_ocr_orientation_fallback_with_ops<O: PageFlowOps>(
         && matches!(rot_cw, 90 | 180 | 270)
     {
         return finish_after_probe_rotation_with_ops(
-            work_page, rot_cw, ctx, keep_debug, scratch, ops,
+            work_page, rot_cw, ctx, true, keep_debug, scratch, ops,
         );
     }
 
-    if tokens.is_empty() {
-        return Ok(PageOutcome {
-            page_number,
-            image_index,
-            tables: Vec::new(),
-            used_native: false,
-            layout_used,
-            rotated_angle: matches!(work_page.rotation_angle, 90 | 180 | 270)
-                .then_some(work_page.rotation_angle),
-            debug_image: keep_debug.then_some(work_page.image),
-            diagnostics: diag,
-        });
-    }
-
-    let effective_pics =
-        filter_effective_pictures(&layout_res.pictures, work_page.width, work_page.height);
-    let table_boxes = regions_to_boxes(&layout_res.tables);
-    let pic_boxes = regions_to_boxes(&effective_pics);
-    let mut safe_grids: Vec<DetectedGrid> =
-        filter_bordered_grids_by_layout(bordered_grids.to_vec(), &table_boxes, &pic_boxes)
-            .into_iter()
-            .filter(|g| g.num_rows() >= 2)
-            .collect();
-    if config.borderless_tables {
-        let exclude = grids_to_boxes(&safe_grids);
-        let bl = detect_borderless_tables(&tokens, work_page.width, work_page.height, &exclude);
-        if !bl.is_empty() {
-            safe_grids.extend(filter_bordered_grids_by_layout(
-                bl,
-                &table_boxes,
-                &pic_boxes,
-            ));
+    let mut fallback_tables = Vec::new();
+    if !tokens.is_empty() {
+        let effective_pics =
+            filter_effective_pictures(&layout_res.pictures, work_page.width, work_page.height);
+        let table_boxes = regions_to_boxes(&layout_res.tables);
+        let pic_boxes = regions_to_boxes(&effective_pics);
+        let mut safe_grids: Vec<DetectedGrid> =
+            filter_bordered_grids_by_layout(bordered_grids.to_vec(), &table_boxes, &pic_boxes)
+                .into_iter()
+                .filter(|g| g.num_rows() >= 2)
+                .collect();
+        if config.borderless_tables {
+            let exclude = grids_to_boxes(&safe_grids);
+            let bl = detect_borderless_tables(&tokens, work_page.width, work_page.height, &exclude);
+            if !bl.is_empty() {
+                safe_grids.extend(filter_bordered_grids_by_layout(
+                    bl,
+                    &table_boxes,
+                    &pic_boxes,
+                ));
+            }
+        }
+        if !safe_grids.is_empty() {
+            safe_grids.sort_by_key(|g| (g.y1, g.x1));
+            let rtl = ctx.resolve_rtl();
+            for grid in &safe_grids {
+                let opts = MapTableOptions {
+                    table_idx: fallback_tables.len() + 1,
+                    backend_name: "opencv",
+                    min_confidence: ctx.min_conf,
+                    implicit_rows: config.implicit_rows,
+                    rtl,
+                    track_cell_confidences: true,
+                    filter_borderless_prose: true,
+                };
+                if let Some(tbl) = map_tokens_to_table_with_diagnostics(
+                    &tokens,
+                    grid,
+                    &work_page,
+                    &opts,
+                    Some(&mut diag.borderless_prose_rejected),
+                ) {
+                    fallback_tables.push(tbl);
+                }
+            }
         }
     }
-    if safe_grids.is_empty() {
-        return Ok(PageOutcome {
-            page_number,
-            image_index,
-            tables: Vec::new(),
-            used_native: false,
-            layout_used,
-            rotated_angle: matches!(work_page.rotation_angle, 90 | 180 | 270)
-                .then_some(work_page.rotation_angle),
-            debug_image: keep_debug.then_some(work_page.image),
-            diagnostics: diag,
-        });
-    }
 
-    safe_grids.sort_by_key(|g| (g.y1, g.x1));
-    let rtl = ctx.resolve_rtl();
-    let mut fallback_tables = Vec::new();
-    for grid in &safe_grids {
-        let opts = MapTableOptions {
-            table_idx: fallback_tables.len() + 1,
-            backend_name: "opencv",
-            min_confidence: ctx.min_conf,
-            implicit_rows: config.implicit_rows,
-            rtl,
-            track_cell_confidences: true,
-            filter_borderless_prose: true,
-        };
-        if let Some(tbl) = map_tokens_to_table_with_diagnostics(
-            &tokens,
-            grid,
+    if fallback_tables.is_empty() && config.borderless_tables && layout_res.tables.is_empty() {
+        let work_gray = get_page_gray(&work_page);
+        let zero_tables = extract_zero_table_borderless_fallback_with_ops(
             &work_page,
-            &opts,
-            Some(&mut diag.borderless_prose_rejected),
-        ) {
-            fallback_tables.push(tbl);
+            work_gray.as_ref(),
+            ctx,
+            layout_res,
+            &mut diag,
+            &PageFlowOcrAdapter(ops),
+        )?;
+        if !zero_tables.is_empty() {
+            return Ok(PageOutcome {
+                page_number,
+                image_index,
+                tables: zero_tables,
+                used_native: false,
+                layout_used,
+                rotated_angle: matches!(work_page.rotation_angle, 90 | 180 | 270)
+                    .then_some(work_page.rotation_angle),
+                debug_image: keep_debug.then_some(work_page.image),
+                diagnostics: diag,
+            });
         }
     }
 
@@ -2839,22 +2882,22 @@ fn extract_zero_table_borderless_fallback_with_ops<O: LayoutOcrOps>(
     // 3. Moderate-confidence `picture` or full-page CC-validated borderless table fallback.
     if fallback_rois.is_empty() && !has_doc_chart_context {
         let has_high_chart_pic = effective_pics.iter().any(|p| p.score >= 0.78);
+        let non_pic_regions: Vec<&LayoutRegion> = layout_res
+            .regions
+            .iter()
+            .filter(|r| r.label != "picture")
+            .collect();
+        let full_reg = LayoutRegion {
+            label: "image".to_owned(),
+            score: 1.0,
+            x1: 0.0,
+            y1: 0.0,
+            x2: page_w as f32,
+            y2: page_h as f32,
+        };
         if !has_high_chart_pic {
-            let full_reg = LayoutRegion {
-                label: "image".to_owned(),
-                score: 1.0,
-                x1: 0.0,
-                y1: 0.0,
-                x2: page_w as f32,
-                y2: page_h as f32,
-            };
             let has_full_frame_photo_picture =
                 !layout_res.pictures.is_empty() && effective_pics.is_empty();
-            let non_pic_regions: Vec<&LayoutRegion> = layout_res
-                .regions
-                .iter()
-                .filter(|r| r.label != "picture")
-                .collect();
             let has_non_picture_region = !non_pic_regions.is_empty();
             let tall_text_count = non_pic_regions
                 .iter()
@@ -2899,6 +2942,36 @@ fn extract_zero_table_borderless_fallback_with_ops<O: LayoutOcrOps>(
                 {
                     fallback_rois.push(full_reg);
                 }
+            }
+        } else if non_pic_regions.is_empty() {
+            // Standalone image/page whose ONLY layout detection is `picture` (e.g. a small
+            // cropped table screenshot with zero surrounding document text/captions/headers):
+            // allow CC-validated borderless table recovery while tagging the ROI as `"image"`
+            // so downstream extraction requires strict `detect_borderless_tables` (never the
+            // looser `build_roi_scoped_table_grid`, guarding against cropped flowchart FPs).
+            let mut pics_by_score: Vec<&LayoutRegion> = effective_pics.iter().collect();
+            pics_by_score.sort_by(|a, b| b.score.total_cmp(&a.score));
+            for pic in pics_by_score {
+                let pic_area =
+                    f64::from((pic.x2 - pic.x1).max(0.0)) * f64::from((pic.y2 - pic.y1).max(0.0));
+                if pic_area >= 0.15 * page_area
+                    && region_has_borderless_table_layout(work_gray, pic, 2, true)
+                {
+                    fallback_rois.push(LayoutRegion {
+                        label: "image".to_owned(),
+                        score: pic.score,
+                        x1: pic.x1,
+                        y1: pic.y1,
+                        x2: pic.x2,
+                        y2: pic.y2,
+                    });
+                    break;
+                }
+            }
+            if fallback_rois.is_empty()
+                && region_has_borderless_table_layout(work_gray, &full_reg, 2, true)
+            {
+                fallback_rois.push(full_reg);
             }
         }
     }
@@ -3315,18 +3388,42 @@ fn run_selective_page_ocr(
                 &exclude,
             ));
         }
-        if target_grids.is_empty() {
-            return Ok(Vec::new());
+        if !target_grids.is_empty() {
+            kept_pairs = work_quads
+                .into_iter()
+                .zip(geom_tokens)
+                .filter(|(_, tok)| target_grids.iter().any(|g| token_inside_grid(tok, g, 6.0)))
+                .collect();
         }
-
-        kept_pairs = work_quads
-            .into_iter()
-            .zip(geom_tokens)
-            .filter(|(_, tok)| target_grids.iter().any(|g| token_inside_grid(tok, g, 6.0)))
-            .collect();
     }
 
     if kept_pairs.is_empty() {
+        if let Some(probe_slot) = orientation_probe.as_deref_mut()
+            && !all_det_quads.is_empty()
+        {
+            let is_locked = ctx.auto_state.as_ref().is_some_and(|a| a.is_locked());
+            let active_lang = ctx
+                .auto_state
+                .as_ref()
+                .filter(|_| is_locked)
+                .and_then(|a| a.resolved_language())
+                .unwrap_or_else(|| lang_cfg.clone());
+            let fallback_lang = if is_locked { &active_lang } else { lang_cfg };
+            if let Some(rot_cw) = detect_180_rotation(
+                &all_det_quads,
+                work_rgb,
+                ctx,
+                &active_lang,
+                ctx.auto_state.as_deref(),
+                fallback_lang,
+                ctx.auto_state.as_deref(),
+                !is_locked,
+                !is_locked,
+                true,
+            )? {
+                *probe_slot = Some(rot_cw);
+            }
+        }
         return Ok(Vec::new());
     }
 
@@ -3394,25 +3491,59 @@ fn run_selective_page_ocr(
 
         if orientation_probe.is_some() {
             let _probe_guard = auto.lock_probe();
+            auto.sync_from_parent_if_locked();
             if !auto.is_locked() {
                 let header_indices = collect_header_indices();
                 let auto_opts = ctx.auto_lang_options(collect_native_hint());
                 let probe_state = AutoLangState::new_with_probe_state(
                     auto.failed_probe_pages(),
                     auto.is_uncertain(),
+                    auto.probe_hint_script(),
                 );
-                let (_code, lines) = probe_state.resolve_crops_with_cancel(
+                let mut raw_h_180: Vec<RgbImage> = Vec::new();
+                let mut crops_180: Vec<RgbImage> = Vec::new();
+                if !all_det_quads.is_empty() {
+                    let (horiz_boxes_180, _) = partition_box_orientations(&all_det_quads);
+                    if horiz_boxes_180.len() >= 3 {
+                        raw_h_180 = crop_axis_boxes(work_rgb, &horiz_boxes_180, ORIENT_MAX_CROPS);
+                        if !raw_h_180.is_empty() {
+                            crops_180 = raw_h_180.iter().map(rotate_rgb_180).collect();
+                        }
+                    }
+                }
+                let mut rot_180: Option<i32> = None;
+                let mut already_checked_180 = false;
+                let orient_180 = (!crops_180.is_empty()).then(|| Orientation180Probe {
+                    raw_h_crops: &raw_h_180,
+                    crops_180: &crops_180,
+                    rotate_cw: &mut rot_180,
+                    checked_180: &mut already_checked_180,
+                });
+                let (_code, lines) = probe_state.resolve_crops_with_orientation_cancel(
                     &crops,
                     &header_indices,
                     ctx.accelerator.resolve()?,
                     &auto_opts,
+                    orient_180,
                     ctx.cancel_check,
                 )?;
+                if let Some(hint) = probe_state.probe_hint_script() {
+                    auto.record_probe_hint_script(Some(&hint));
+                }
+                if let Some(rot_cw) = rot_180
+                    && matches!(rot_cw, 90 | 180 | 270)
+                {
+                    if let Some(probe_slot) = orientation_probe.as_deref_mut() {
+                        *probe_slot = Some(rot_cw);
+                    }
+                    return Ok(Vec::new());
+                }
                 checked_180_in_lock = true;
                 if let Some(probe_slot) = orientation_probe.as_deref_mut()
+                    && !already_checked_180
                     && !all_det_quads.is_empty()
                 {
-                    let s0_lock = weighted_rec_score(&lines);
+                    let s0_lock = weighted_rec_score(&lines, Some(crops.len()));
                     let non_empty_lock = lines.iter().filter(|l| !l.text.trim().is_empty()).count();
                     if (s0_lock < ORIENT_HIGH_CONF_SHORTCIRCUIT || non_empty_lock < 3)
                         && let Some(rot_cw) = detect_180_rotation(
@@ -3420,8 +3551,12 @@ fn run_selective_page_ocr(
                             work_rgb,
                             ctx,
                             probe_state.resolved_language().as_ref().unwrap_or(lang_cfg),
+                            Some(&probe_state),
                             lang_cfg,
+                            Some(auto.as_ref()),
+                            false,
                             true,
+                            false,
                         )?
                     {
                         *probe_slot = Some(rot_cw);
@@ -3469,7 +3604,7 @@ fn run_selective_page_ocr(
         && !all_det_quads.is_empty()
         && !checked_180_in_lock
     {
-        let s0 = weighted_rec_score(&final_lines);
+        let s0 = weighted_rec_score(&final_lines, Some(crops.len()));
         let non_empty = final_lines
             .iter()
             .filter(|l| !l.text.trim().is_empty())
@@ -3482,13 +3617,23 @@ fn run_selective_page_ocr(
                 .filter(|_| is_locked)
                 .and_then(|a| a.resolved_language())
                 .unwrap_or_else(|| lang_cfg.clone());
+            let fallback_lang = if is_locked { &active_lang } else { lang_cfg };
+            let fallback_auto = if is_locked {
+                ctx.auto_state.as_deref()
+            } else {
+                None
+            };
             if let Some(rot_cw) = detect_180_rotation(
                 &all_det_quads,
                 work_rgb,
                 ctx,
                 &active_lang,
-                lang_cfg,
+                ctx.auto_state.as_deref(),
+                fallback_lang,
+                fallback_auto,
+                false,
                 !is_locked,
+                false,
             )? {
                 *probe_slot = Some(rot_cw);
                 return Ok(Vec::new());
@@ -3539,6 +3684,7 @@ fn score_orientation_crops(
     crops: &[RgbImage],
     ctx: &PipelineContext<'_>,
     base_lang: &ResolvedOcrLanguage,
+    auto_state: Option<&AutoLangState>,
     allow_auto_probe: bool,
 ) -> Result<f32> {
     let rec_opts = OcrEngineOptions {
@@ -3555,13 +3701,13 @@ fn score_orientation_crops(
         crops,
         ctx,
         base_lang,
+        auto_state,
         allow_auto_probe,
         || {
-            let (core, extra) = list_installed_auto_probe_candidates_partitioned(
+            list_installed_auto_probe_candidates_partitioned(
                 ctx.config.lang_dir.as_deref(),
                 ctx.config.ocr_lang_hint.as_deref(),
-            );
-            core.into_iter().chain(extra).collect()
+            )
         },
         |lang_cfg, batch, cancel_check| {
             recognize_crops_rec_only_offline_with_cancel(
@@ -3575,16 +3721,70 @@ fn score_orientation_crops(
     )
 }
 
+fn probe_orientation_candidate_lines<R>(
+    cand_code: &str,
+    crops: &[RgbImage],
+    ctx: &PipelineContext<'_>,
+    recognize: &mut R,
+) -> Result<(f32, usize)>
+where
+    R: FnMut(&ResolvedOcrLanguage, &[RgbImage], Option<CancelCheck<'_>>) -> Result<Vec<OcrRecLine>>,
+{
+    if crops.is_empty() {
+        return Ok((0.0, 0));
+    }
+    let Ok(cand_cfg) =
+        resolve_ocr_language_by_name(Some(cand_code), ctx.config.lang_dir.as_deref())
+    else {
+        return Ok((0.0, 0));
+    };
+    let tripped = std::sync::atomic::AtomicBool::new(false);
+    let trip_cb = ctx.cancel_check.map(|cb| {
+        let tripped_ref = &tripped;
+        move || -> Result<()> {
+            let res = cb();
+            if res.is_err() {
+                tripped_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            res
+        }
+    });
+    let cand_lines = match recognize(
+        &cand_cfg,
+        crops,
+        trip_cb.as_ref().map(|f| f as CancelCheck<'_>),
+    ) {
+        Ok(lines) => lines,
+        Err(err)
+            if tripped.load(std::sync::atomic::Ordering::Relaxed)
+                || matches!(err, PdfToCsvError::Cancelled(_)) =>
+        {
+            return Err(err);
+        }
+        Err(_) => return Ok((0.0, 0)),
+    };
+    let Some((_med_conf, native_chars, _indices)) =
+        evaluate_candidate_native_lines(&cand_lines, cand_code, crops.len())
+    else {
+        return Ok((0.0, 0));
+    };
+    Ok((
+        weighted_rec_score(&cand_lines, Some(crops.len())),
+        native_chars,
+    ))
+}
+
 fn score_orientation_crops_with_hooks<L, R>(
     crops: &[RgbImage],
     ctx: &PipelineContext<'_>,
     base_lang: &ResolvedOcrLanguage,
+    auto_state: Option<&AutoLangState>,
     allow_auto_probe: bool,
     list_candidates: L,
     mut recognize: R,
 ) -> Result<f32>
 where
-    L: FnOnce() -> Vec<String>,
+    L: FnOnce() -> (Vec<String>, Vec<String>),
     R: FnMut(&ResolvedOcrLanguage, &[RgbImage], Option<CancelCheck<'_>>) -> Result<Vec<OcrRecLine>>,
 {
     if crops.is_empty() {
@@ -3592,55 +3792,252 @@ where
     }
     ctx.check_cancelled()?;
     let lines = recognize(base_lang, crops, ctx.cancel_check)?;
-    let mut best_score = weighted_rec_score(&lines);
+    let base_score = weighted_rec_score(&lines, Some(crops.len()));
+    let mut best_score = base_score;
+    let mut best_code: Option<String> = None;
 
     if best_score < ORIENT_HIGH_CONF_SHORTCIRCUIT
         && allow_auto_probe
         && is_auto_language(&ctx.config.ocr_lang)
-        && ctx.auto_state.as_ref().is_none_or(|a| !a.is_locked())
+        && auto_state.is_none_or(|a| !a.is_locked())
     {
-        for cand_code in list_candidates() {
+        let (mut core_cands, mut extra_cands) = list_candidates();
+        let hint_script = auto_state.and_then(AutoLangState::probe_hint_script);
+        prioritize_probe_script(&mut core_cands, &mut extra_cands, hint_script.as_deref());
+        let mut short_circuited = false;
+
+        let mut try_cand = |cand_code: &str,
+                            best_score: &mut f32,
+                            best_code: &mut Option<String>|
+         -> Result<bool> {
             ctx.check_cancelled()?;
-            let Ok(cand_cfg) =
-                resolve_ocr_language_by_name(Some(&cand_code), ctx.config.lang_dir.as_deref())
-            else {
-                continue;
-            };
-            let tripped = std::sync::atomic::AtomicBool::new(false);
-            let trip_cb = ctx.cancel_check.map(|cb| {
-                let tripped_ref = &tripped;
-                move || -> Result<()> {
-                    let res = cb();
-                    if res.is_err() {
-                        tripped_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    res
-                }
-            });
-            let cand_lines = match recognize(
-                &cand_cfg,
-                crops,
-                trip_cb.as_ref().map(|f| f as CancelCheck<'_>),
-            ) {
-                Ok(lines) => lines,
-                Err(err)
-                    if tripped.load(std::sync::atomic::Ordering::Relaxed)
-                        || matches!(err, PdfToCsvError::Cancelled(_)) =>
-                {
-                    return Err(err);
-                }
-                Err(_) => continue,
-            };
-            let cand_score = weighted_rec_score(&cand_lines);
-            if cand_score > best_score {
-                best_score = cand_score;
-                if best_score >= 0.90 {
+            let is_core_script = is_core_probe_script(cand_code);
+            let (cand_weighted, script_chars) =
+                probe_orientation_candidate_lines(cand_code, crops, ctx, &mut recognize)?;
+            if cand_weighted > *best_score {
+                *best_score = cand_weighted;
+                *best_code = Some(cand_code.to_owned());
+            }
+            if *best_score >= 0.90 {
+                return Ok(true);
+            }
+            Ok(is_core_script
+                && cand_weighted >= ORIENT_CORE_SHORTCIRCUIT_CONF
+                && script_chars >= ORIENT_CORE_SHORTCIRCUIT_CHARS
+                && (cand_weighted - base_score) >= ORIENT_CORE_SHORTCIRCUIT_MARGIN)
+        };
+
+        for cand_code in &core_cands {
+            if try_cand(cand_code, &mut best_score, &mut best_code)? {
+                short_circuited = true;
+                break;
+            }
+        }
+
+        let core_clear = best_code.as_deref().is_some_and(is_core_probe_script)
+            && best_score >= ORIENT_SKIP_EXTRA_CONF
+            && (best_score - base_score) >= ORIENT_SKIP_EXTRA_MARGIN;
+        if !short_circuited && !core_clear {
+            for cand_code in &extra_cands {
+                if try_cand(cand_code, &mut best_score, &mut best_code)? {
                     break;
                 }
             }
         }
+
+        if let Some(ref code) = best_code
+            && best_score >= ORIENT_SIDEWAYS_MIN_SCORE
+            && let Some(auto) = auto_state
+        {
+            auto.record_probe_hint_script(Some(code));
+        }
     }
     Ok(best_score)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_orientation_pair(
+    crops_a: &[RgbImage],
+    crops_b: &[RgbImage],
+    ctx: &PipelineContext<'_>,
+    base_lang: &ResolvedOcrLanguage,
+    auto_state: Option<&AutoLangState>,
+    allow_auto_probe: bool,
+    shortcircuit_a_only: bool,
+) -> Result<(f32, f32)> {
+    let rec_opts = OcrEngineOptions {
+        strict_device: ctx.config.strict_device,
+        workers: Some(ctx.effective_workers),
+        intra_threads: None,
+        use_cls: false,
+        cls_model_path: None,
+        max_side_len: ctx.max_side_len,
+        min_confidence: 0.0,
+        offline: Some(true),
+    };
+    score_orientation_pair_with_hooks(
+        crops_a,
+        crops_b,
+        ctx,
+        base_lang,
+        auto_state,
+        allow_auto_probe,
+        shortcircuit_a_only,
+        || {
+            list_installed_auto_probe_candidates_partitioned(
+                ctx.config.lang_dir.as_deref(),
+                ctx.config.ocr_lang_hint.as_deref(),
+            )
+        },
+        |lang_cfg, batch, cancel_check| {
+            recognize_crops_rec_only_offline_with_cancel(
+                lang_cfg,
+                ctx.accelerator.resolve()?,
+                &rec_opts,
+                batch,
+                cancel_check,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_orientation_pair_with_hooks<L, R>(
+    crops_a: &[RgbImage],
+    crops_b: &[RgbImage],
+    ctx: &PipelineContext<'_>,
+    base_lang: &ResolvedOcrLanguage,
+    auto_state: Option<&AutoLangState>,
+    allow_auto_probe: bool,
+    shortcircuit_a_only: bool,
+    list_candidates: L,
+    mut recognize: R,
+) -> Result<(f32, f32)>
+where
+    L: FnOnce() -> (Vec<String>, Vec<String>),
+    R: FnMut(&ResolvedOcrLanguage, &[RgbImage], Option<CancelCheck<'_>>) -> Result<Vec<OcrRecLine>>,
+{
+    if crops_a.is_empty() && crops_b.is_empty() {
+        return Ok((0.0, 0.0));
+    }
+    ctx.check_cancelled()?;
+    let mut best_a = if crops_a.is_empty() {
+        0.0
+    } else {
+        let lines_a = recognize(base_lang, crops_a, ctx.cancel_check)?;
+        weighted_rec_score(&lines_a, Some(crops_a.len()))
+    };
+    if shortcircuit_a_only && best_a >= ORIENT_HIGH_CONF_SHORTCIRCUIT {
+        return Ok((best_a, 0.0));
+    }
+    ctx.check_cancelled()?;
+    let mut best_b = if crops_b.is_empty() {
+        0.0
+    } else {
+        let lines_b = recognize(base_lang, crops_b, ctx.cancel_check)?;
+        weighted_rec_score(&lines_b, Some(crops_b.len()))
+    };
+    if best_a.max(best_b) >= ORIENT_HIGH_CONF_SHORTCIRCUIT {
+        return Ok((best_a, best_b));
+    }
+
+    if allow_auto_probe
+        && is_auto_language(&ctx.config.ocr_lang)
+        && auto_state.is_none_or(|a| !a.is_locked())
+    {
+        let (mut core_cands, mut extra_cands) = list_candidates();
+        let hint_script = auto_state.and_then(AutoLangState::probe_hint_script);
+        prioritize_probe_script(&mut core_cands, &mut extra_cands, hint_script.as_deref());
+        struct PairScoreState {
+            best_a: f32,
+            best_b: f32,
+            best_code_a: Option<String>,
+            best_code_b: Option<String>,
+        }
+        let mut pair_state = PairScoreState {
+            best_a,
+            best_b,
+            best_code_a: None,
+            best_code_b: None,
+        };
+        let mut short_circuited = false;
+
+        let mut try_pair_cand = |cand_code: &str, st: &mut PairScoreState| -> Result<bool> {
+            ctx.check_cancelled()?;
+            let is_core_script = is_core_probe_script(cand_code);
+            let (wa, chars_a) = if crops_a.is_empty() {
+                (0.0, 0)
+            } else {
+                probe_orientation_candidate_lines(cand_code, crops_a, ctx, &mut recognize)?
+            };
+            if wa > st.best_a {
+                st.best_a = wa;
+                st.best_code_a = Some(cand_code.to_owned());
+            }
+            ctx.check_cancelled()?;
+            let (wb, chars_b) = if crops_b.is_empty() {
+                (0.0, 0)
+            } else {
+                probe_orientation_candidate_lines(cand_code, crops_b, ctx, &mut recognize)?
+            };
+            if wb > st.best_b {
+                st.best_b = wb;
+                st.best_code_b = Some(cand_code.to_owned());
+            }
+            if st.best_a.max(st.best_b) >= 0.90 && (st.best_a - st.best_b).abs() >= 0.10 {
+                return Ok(true);
+            }
+            let (win_w, win_chars) = if wa >= wb {
+                (wa, chars_a)
+            } else {
+                (wb, chars_b)
+            };
+            Ok(is_core_script
+                && win_w >= ORIENT_CORE_SHORTCIRCUIT_CONF
+                && win_chars >= ORIENT_CORE_SHORTCIRCUIT_CHARS
+                && (st.best_a - st.best_b).abs() >= ORIENT_CORE_SHORTCIRCUIT_MARGIN
+                && win_w >= st.best_a.max(st.best_b) - 1e-6)
+        };
+
+        for cand_code in &core_cands {
+            if try_pair_cand(cand_code, &mut pair_state)? {
+                short_circuited = true;
+                break;
+            }
+        }
+
+        let pair_winner_code = if pair_state.best_a >= pair_state.best_b {
+            pair_state.best_code_a.as_deref()
+        } else {
+            pair_state.best_code_b.as_deref()
+        };
+        let core_clear = pair_winner_code.is_some_and(is_core_probe_script)
+            && pair_state.best_a.max(pair_state.best_b) >= ORIENT_SKIP_EXTRA_CONF
+            && (pair_state.best_a - pair_state.best_b).abs() >= ORIENT_SKIP_EXTRA_MARGIN;
+        if !short_circuited && !core_clear {
+            for cand_code in &extra_cands {
+                if try_pair_cand(cand_code, &mut pair_state)? {
+                    break;
+                }
+            }
+        }
+
+        best_a = pair_state.best_a;
+        best_b = pair_state.best_b;
+        let winner_code = if best_a >= best_b {
+            pair_state.best_code_a.as_deref()
+        } else {
+            pair_state.best_code_b.as_deref()
+        };
+        if let Some(code) = winner_code
+            && best_a.max(best_b) >= ORIENT_SIDEWAYS_MIN_SCORE
+            && let Some(auto) = auto_state
+        {
+            auto.record_probe_hint_script(Some(code));
+        }
+    }
+
+    Ok((best_a, best_b))
 }
 
 fn detect_sideways_rotation(
@@ -3668,21 +4065,33 @@ fn detect_sideways_rotation(
         .and_then(|a| a.resolved_language())
         .unwrap_or_else(|| lang_cfg.clone());
 
-    let s90 = score_orientation_crops(&crops_90, ctx, &base_lang, !is_locked)?;
-    let s270 = score_orientation_crops(&crops_270, ctx, &base_lang, !is_locked)?;
+    let (s90, s270) = score_orientation_pair(
+        &crops_90,
+        &crops_270,
+        ctx,
+        &base_lang,
+        ctx.auto_state.as_deref(),
+        !is_locked,
+        false,
+    )?;
     if s90.max(s270) < ORIENT_SIDEWAYS_MIN_SCORE {
         return Ok(None);
     }
     Ok(Some(if s90 >= s270 { 90 } else { 270 }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detect_180_rotation(
     quads: &[OcrDetQuad],
     work_rgb: &RgbImage,
     ctx: &PipelineContext<'_>,
     upright_lang: &ResolvedOcrLanguage,
+    upright_auto_state: Option<&AutoLangState>,
     fallback_lang: &ResolvedOcrLanguage,
+    fallback_auto_state: Option<&AutoLangState>,
+    allow_auto_probe_upright: bool,
     allow_auto_probe_180: bool,
+    shortcircuit_on_upright: bool,
 ) -> Result<Option<i32>> {
     let (horiz, _) = partition_box_orientations(quads);
     if horiz.len() < 3 {
@@ -3692,37 +4101,42 @@ fn detect_180_rotation(
     if raw_h.is_empty() {
         return Ok(None);
     }
-    let sa = score_orientation_crops(&raw_h, ctx, upright_lang, false)?;
     let crops_180: Vec<RgbImage> = raw_h.iter().map(rotate_rgb_180).collect();
-    let lang_180 = if allow_auto_probe_180 {
-        fallback_lang
-    } else {
-        upright_lang
-    };
-    let sb = score_orientation_crops(&crops_180, ctx, lang_180, allow_auto_probe_180)?;
+    let (sa, sb) =
+        if allow_auto_probe_upright && allow_auto_probe_180 && upright_lang == fallback_lang {
+            score_orientation_pair(
+                &raw_h,
+                &crops_180,
+                ctx,
+                fallback_lang,
+                fallback_auto_state.or(upright_auto_state),
+                true,
+                shortcircuit_on_upright,
+            )?
+        } else {
+            let sa = score_orientation_crops(
+                &raw_h,
+                ctx,
+                upright_lang,
+                upright_auto_state,
+                allow_auto_probe_upright,
+            )?;
+            if shortcircuit_on_upright && sa >= ORIENT_HIGH_CONF_SHORTCIRCUIT {
+                return Ok(None);
+            }
+            let sb = score_orientation_crops(
+                &crops_180,
+                ctx,
+                fallback_lang,
+                fallback_auto_state,
+                allow_auto_probe_180,
+            )?;
+            (sa, sb)
+        };
     if sb >= ORIENT_180_MIN_SCORE && sb > sa + ORIENT_180_MIN_MARGIN {
         return Ok(Some(180));
     }
     Ok(None)
-}
-
-fn weighted_rec_score(lines: &[OcrRecLine]) -> f32 {
-    let mut w_sum = 0.0_f64;
-    let mut t_sum = 0.0_f64;
-    for line in lines {
-        let trimmed = line.text.trim();
-        if trimmed.is_empty() || !line.confidence.is_finite() {
-            continue;
-        }
-        let w = (trimmed.chars().count().min(12)) as f64;
-        w_sum += w;
-        t_sum += w * f64::from(line.confidence);
-    }
-    if w_sum > 0.0 {
-        (t_sum / w_sum) as f32
-    } else {
-        0.0
-    }
 }
 
 fn partition_box_orientations(quads: &[OcrDetQuad]) -> (Vec<OrientedBox>, Vec<OrientedBox>) {
@@ -5962,6 +6376,44 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(resolve_effective_workers(&explicit_gpu, &gpu_acc, 16, 4), 1);
+
+        // GPU allows parallel CPU workers for pure-native digital fast-path (no ONNX),
+        // but pins back to 1 whenever layout/borderless ONNX execution could occur.
+        let gpu_native_fast = ExtractionConfig {
+            workers: 4,
+            text_source: TextSourceMode::Native,
+            borderless_tables: false,
+            layout: LayoutMode::Auto,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_effective_workers(&gpu_native_fast, &gpu_acc, 16, 0),
+            4
+        );
+        let gpu_native_fast_auto = ExtractionConfig {
+            workers: 0,
+            ..gpu_native_fast.clone()
+        };
+        assert_eq!(
+            resolve_effective_workers(&gpu_native_fast_auto, &gpu_acc, 16, 0),
+            detect_available_cpus().clamp(1, MAX_AUTO_CPU_WORKERS)
+        );
+        let gpu_native_borderless = ExtractionConfig {
+            borderless_tables: true,
+            ..gpu_native_fast.clone()
+        };
+        assert_eq!(
+            resolve_effective_workers(&gpu_native_borderless, &gpu_acc, 16, 0),
+            1
+        );
+        let gpu_native_layout_always = ExtractionConfig {
+            layout: LayoutMode::Always,
+            ..gpu_native_fast
+        };
+        assert_eq!(
+            resolve_effective_workers(&gpu_native_layout_always, &gpu_acc, 16, 0),
+            1
+        );
     }
 
     #[test]
@@ -7103,8 +7555,14 @@ mod tests {
             &crops,
             &ctx,
             &en_cfg,
+            None,
             true,
-            || vec!["ar".to_owned(), "cyrillic".to_owned(), "he".to_owned()],
+            || {
+                (
+                    vec!["ar".to_owned(), "cyrillic".to_owned(), "he".to_owned()],
+                    vec![],
+                )
+            },
             |lang_cfg, batch, _cancel| {
                 if lang_cfg.lang_rec == "EN" {
                     return Ok(vec![
@@ -7142,8 +7600,9 @@ mod tests {
             &crops,
             &ctx_rt,
             &en_cfg,
+            None,
             true,
-            || vec!["ar".to_owned()],
+            || (vec!["ar".to_owned()], vec![]),
             |lang_cfg, batch, cancel| {
                 if lang_cfg.lang_rec == "EN" {
                     return Ok(vec![
@@ -8373,7 +8832,7 @@ mod tests {
             }
             fn dispatch_selective_ocr(
                 &self,
-                _work_page: &PageImage,
+                work_page: &PageImage,
                 _ctx: &PipelineContext<'_>,
                 _grids: &[DetectedGrid],
                 _detect_borderless: bool,
@@ -8381,6 +8840,38 @@ mod tests {
                 _orientation_probe: Option<&mut Option<i32>>,
                 _cached_upgrade: &mut Option<(PageImage, f32, f32, f32, f32)>,
             ) -> Result<Vec<OcrToken>> {
+                if work_page.page_number == 3 {
+                    // 2-column wrapped prose paragraphs (no numbers/currency) -> rejected as prose!
+                    let prose_rows = [
+                        (
+                            "the quarterly newsletter highlights",
+                            "several ongoing initiatives across",
+                        ),
+                        (
+                            "regional operations and explains",
+                            "how community teams coordinate",
+                        ),
+                        (
+                            "their weekly planning sessions",
+                            "while sharing practical lessons",
+                        ),
+                        (
+                            "from recent field deployments",
+                            "across multiple partner sites",
+                        ),
+                        (
+                            "and reviewing feedback collected",
+                            "during seasonal listening tours",
+                        ),
+                    ];
+                    let mut toks = Vec::with_capacity(prose_rows.len() * 2);
+                    for (idx, (left_col, right_col)) in prose_rows.into_iter().enumerate() {
+                        let y0 = 180.0 + (idx as f32) * 45.0;
+                        toks.push(OcrToken::new(left_col, 80.0, y0, 360.0, y0 + 26.0));
+                        toks.push(OcrToken::new(right_col, 430.0, y0, 710.0, y0 + 26.0));
+                    }
+                    return Ok(toks);
+                }
                 Ok(vec![
                     OcrToken::new("Item", 90.0, 180.0, 190.0, 210.0),
                     OcrToken::new("Price", 560.0, 180.0, 680.0, 210.0),
@@ -8419,50 +8910,299 @@ mod tests {
             }
         }
 
+        let img = make_non_blank_rgb(800, 1000);
+        let run_workers = |workers: usize| {
+            let cfg = ExtractionConfig {
+                device: DeviceMode::Cpu,
+                layout: LayoutMode::Auto,
+                borderless_tables: true,
+                auto_rotate: false,
+                deskew: false,
+                workers,
+                ..Default::default()
+            };
+            let acc_wrap = cpu_acc_wrap();
+            let ctx = make_cpu_ctx(&cfg, &acc_wrap, None, None);
+            let pages: Vec<Result<PageImage>> = vec![
+                Ok(PageImage::new(1, 0, img.clone(), PageSourceMode::Render)),
+                Ok(PageImage::new(2, 0, img.clone(), PageSourceMode::Render)),
+                Ok(PageImage::new(3, 0, img.clone(), PageSourceMode::Render)),
+            ];
+            let mut opened = pages.into_iter();
+            let mut acc = ResultAccumulator::new(&cfg, false, format!("w{workers}_diag"));
+            let mut on_progress = |_: usize, _: usize, _: &str| {};
+            if workers == 1 {
+                for page in opened {
+                    let page = page.unwrap();
+                    let mut scratch = BorderedScratch::default();
+                    let out =
+                        process_page_with_ops(page, &ctx, false, &mut scratch, &CodeReceiptOps)
+                            .unwrap();
+                    acc.record_ordered(out).unwrap();
+                }
+            } else {
+                run_bounded_parallel_window_with(
+                    &mut opened,
+                    &ctx,
+                    workers,
+                    0,
+                    3,
+                    &mut on_progress,
+                    &mut acc,
+                    |page, ctx, keep_dbg| {
+                        let mut scratch = BorderedScratch::default();
+                        process_page_with_ops(page, ctx, keep_dbg, &mut scratch, &CodeReceiptOps)
+                    },
+                )
+                .unwrap();
+            }
+            let layout_pages = acc.layout_page_set.len();
+            let ocr_invoked_pages = acc.ocr_invoked_page_set.len();
+            let ocr_token_count = acc.ocr_token_count;
+            let zero_table_fallback_pages = acc.zero_table_fallback_pages;
+            let borderless_prose_rejected = acc.borderless_prose_rejected;
+            let layout_label_counts = acc.layout_label_counts.clone();
+            let (groups, _) = acc.finalize_groups_and_debug(&cfg).unwrap();
+            let rows: Vec<Vec<Vec<String>>> = groups.iter().map(|g| g.csv_rows()).collect();
+            (
+                layout_pages,
+                ocr_invoked_pages,
+                ocr_token_count,
+                zero_table_fallback_pages,
+                borderless_prose_rejected,
+                layout_label_counts,
+                rows,
+            )
+        };
+
+        let r1 = run_workers(1);
+        let r2 = run_workers(2);
+        assert_eq!(r1.0, 3);
+        assert_eq!(r1.1, 3);
+        assert_eq!(r1.2, 22);
+        assert_eq!(r1.3, 3);
+        assert_eq!(r1.4, 1);
+        assert_eq!(r1.5, BTreeMap::from([("code".to_owned(), 3usize)]));
+        assert_eq!(r1.6.len(), 1);
+        assert_eq!(r2, r1);
+    }
+
+    #[test]
+    fn sole_picture_cropped_table_screenshot_recovers_table_and_blocks_doc_charts_and_flowcharts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Render a realistic 690x150 cropped 4x4 borderless table screenshot with clear CC bands.
+        let (w, h) = (690u32, 150u32);
+        let mut screenshot_img = RgbImage::from_pixel(w, h, image::Rgb([255, 255, 255]));
+        for ry in [14u32, 46, 78, 110] {
+            for (cx1, cx2) in [(18u32, 220u32), (285, 360), (425, 500), (565, 650)] {
+                let mut gx = cx1;
+                while gx < cx2 {
+                    for y in ry..(ry + 16).min(h) {
+                        for x in gx..(gx + 5).min(cx2) {
+                            screenshot_img.put_pixel(x, y, image::Rgb([25, 25, 25]));
+                        }
+                    }
+                    gx += 10;
+                }
+            }
+        }
+        let sole_pic = LayoutRegion {
+            label: "picture".to_owned(),
+            score: 0.90,
+            x1: 20.0,
+            y1: 12.0,
+            x2: 668.0,
+            y2: 138.0,
+        };
+        let table_tokens = vec![
+            OcrToken::new("Показатель", 20.0, 14.0, 210.0, 32.0),
+            OcrToken::new("2024", 288.0, 14.0, 355.0, 32.0),
+            OcrToken::new("2025", 428.0, 14.0, 495.0, 32.0),
+            OcrToken::new("Изм.", 568.0, 14.0, 640.0, 32.0),
+            OcrToken::new("Выручка", 20.0, 46.0, 175.0, 64.0),
+            OcrToken::new("1240", 288.0, 46.0, 355.0, 64.0),
+            OcrToken::new("1580", 428.0, 46.0, 495.0, 64.0),
+            OcrToken::new("+27%", 568.0, 46.0, 645.0, 64.0),
+            OcrToken::new("Прибыль", 20.0, 78.0, 180.0, 96.0),
+            OcrToken::new("310", 288.0, 78.0, 345.0, 96.0),
+            OcrToken::new("420", 428.0, 78.0, 485.0, 96.0),
+            OcrToken::new("+35%", 568.0, 78.0, 645.0, 96.0),
+            OcrToken::new("Чистая", 20.0, 110.0, 165.0, 128.0),
+            OcrToken::new("215", 288.0, 110.0, 345.0, 128.0),
+            OcrToken::new("298", 428.0, 110.0, 485.0, 128.0),
+            OcrToken::new("+39%", 568.0, 110.0, 645.0, 128.0),
+        ];
+
+        struct SolePicOps {
+            layout: PageLayoutResult,
+            tokens: Vec<OcrToken>,
+            ocr_calls: AtomicUsize,
+        }
+        impl PageFlowOps for SolePicOps {
+            fn predict_orientation(
+                &self,
+                _rgb: &RgbImage,
+                _ctx: &PipelineContext<'_>,
+            ) -> Result<OrientationPrediction> {
+                Ok(OrientationPrediction {
+                    angle_deg: 0,
+                    rotate_cw_to_upright: 0,
+                    confidence: 0.99,
+                })
+            }
+            fn detect_layout(
+                &self,
+                _rgb: &RgbImage,
+                _ctx: &PipelineContext<'_>,
+            ) -> Result<PageLayoutResult> {
+                Ok(self.layout.clone())
+            }
+            fn dispatch_selective_ocr(
+                &self,
+                _work_page: &PageImage,
+                _ctx: &PipelineContext<'_>,
+                _grids: &[DetectedGrid],
+                _detect_borderless: bool,
+                _crop_box: Option<RoiRect>,
+                _orientation_probe: Option<&mut Option<i32>>,
+                _cached_upgrade: &mut Option<(PageImage, f32, f32, f32, f32)>,
+            ) -> Result<Vec<OcrToken>> {
+                self.ocr_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.tokens.clone())
+            }
+            fn extract_regions(
+                &self,
+                work_page: &PageImage,
+                work_gray: &GrayImage,
+                ctx: &PipelineContext<'_>,
+                layout_res: &PageLayoutResult,
+                bordered_grids: &[DetectedGrid],
+                use_native_layer: bool,
+                allow_ocr: bool,
+                orientation_probe: Option<&mut Option<i32>>,
+                diag: &mut PageDiagnostics,
+                scratch: &mut BorderedScratch,
+            ) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)> {
+                extract_layout_regions_and_grids_with_ops(
+                    work_page,
+                    work_gray,
+                    ctx,
+                    layout_res,
+                    bordered_grids,
+                    use_native_layer,
+                    allow_ocr,
+                    orientation_probe,
+                    diag,
+                    scratch,
+                    &PageFlowOcrAdapter(self),
+                )
+            }
+        }
+
         let cfg = ExtractionConfig {
             device: DeviceMode::Cpu,
             layout: LayoutMode::Auto,
             borderless_tables: true,
             auto_rotate: false,
             deskew: false,
-            workers: 2,
+            workers: 1,
             ..Default::default()
         };
         let acc_wrap = cpu_acc_wrap();
         let ctx = make_cpu_ctx(&cfg, &acc_wrap, None, None);
-        let img = make_non_blank_rgb(800, 1000);
-        let pages: Vec<Result<PageImage>> = vec![
-            Ok(PageImage::new(1, 0, img.clone(), PageSourceMode::Render)),
-            Ok(PageImage::new(2, 0, img, PageSourceMode::Render)),
-        ];
-        let mut opened = pages.into_iter();
-        let mut acc = ResultAccumulator::new(&cfg, false, "w2_diag".to_owned());
-        let mut on_progress = |_: usize, _: usize, _: &str| {};
-        run_bounded_parallel_window_with(
-            &mut opened,
-            &ctx,
-            2,
-            0,
-            2,
-            &mut on_progress,
-            &mut acc,
-            |page, ctx, keep_dbg| {
-                let mut scratch = BorderedScratch::default();
-                process_page_with_ops(page, ctx, keep_dbg, &mut scratch, &CodeReceiptOps)
+
+        // 1. Sole `picture` (0 non-picture regions) recovers the 4x4 Russian table!
+        let ops1 = SolePicOps {
+            layout: PageLayoutResult {
+                regions: vec![sole_pic.clone()],
+                tables: Vec::new(),
+                pictures: vec![sole_pic.clone()],
+                captions: Vec::new(),
             },
+            tokens: table_tokens.clone(),
+            ocr_calls: AtomicUsize::new(0),
+        };
+        let mut scratch = BorderedScratch::default();
+        let out1 = process_page_with_ops(
+            PageImage::new(1, 0, screenshot_img.clone(), PageSourceMode::Image),
+            &ctx,
+            false,
+            &mut scratch,
+            &ops1,
         )
         .unwrap();
-
-        assert_eq!(acc.layout_pages, 2);
-        assert_eq!(acc.ocr_invoked_pages, 2);
-        assert_eq!(acc.ocr_token_count, 12);
-        assert_eq!(acc.zero_table_fallback_pages, 2);
+        assert_eq!(ops1.ocr_calls.load(Ordering::SeqCst), 1);
+        assert!(out1.diagnostics.ocr_invoked);
+        assert!(out1.diagnostics.zero_table_fallback);
+        assert_eq!(out1.tables.len(), 1);
         assert_eq!(
-            acc.layout_label_counts,
-            BTreeMap::from([("code".to_owned(), 2usize)])
+            out1.tables[0].rows,
+            vec![
+                vec!["Показатель", "2024", "2025", "Изм."],
+                vec!["Выручка", "1240", "1580", "+27%"],
+                vec!["Прибыль", "310", "420", "+35%"],
+                vec!["Чистая", "215", "298", "+39%"],
+            ]
         );
-        let (groups, _) = acc.finalize_groups_and_debug(&cfg).unwrap();
-        assert_eq!(groups.len(), 1);
+
+        // 2. Guardrail A: same `picture` + ANY non-picture region -> 0 OCR calls, 0 tables.
+        let doc_txt = LayoutRegion {
+            label: "text".to_owned(),
+            score: 0.85,
+            x1: 20.0,
+            y1: 2.0,
+            x2: 220.0,
+            y2: 12.0,
+        };
+        let ops2 = SolePicOps {
+            layout: PageLayoutResult {
+                regions: vec![sole_pic.clone(), doc_txt],
+                tables: Vec::new(),
+                pictures: vec![sole_pic.clone()],
+                captions: Vec::new(),
+            },
+            tokens: table_tokens,
+            ocr_calls: AtomicUsize::new(0),
+        };
+        let out2 = process_page_with_ops(
+            PageImage::new(1, 0, screenshot_img.clone(), PageSourceMode::Image),
+            &ctx,
+            false,
+            &mut scratch,
+            &ops2,
+        )
+        .unwrap();
+        assert_eq!(ops2.ocr_calls.load(Ordering::SeqCst), 0);
+        assert!(out2.tables.is_empty());
+
+        // 3. Guardrail B: sole `picture` with scattered flowchart tokens -> 0 tables!
+        let flowchart_tokens = vec![
+            OcrToken::new("Start Pipeline", 20.0, 14.0, 180.0, 32.0),
+            OcrToken::new("Validate Input Schema", 220.0, 44.0, 460.0, 62.0),
+            OcrToken::new("Branch A", 30.0, 76.0, 150.0, 94.0),
+            OcrToken::new("Branch B", 510.0, 76.0, 650.0, 94.0),
+            OcrToken::new("Merge Outputs & Notify", 210.0, 112.0, 470.0, 130.0),
+        ];
+        let ops3 = SolePicOps {
+            layout: PageLayoutResult {
+                regions: vec![sole_pic.clone()],
+                tables: Vec::new(),
+                pictures: vec![sole_pic],
+                captions: Vec::new(),
+            },
+            tokens: flowchart_tokens,
+            ocr_calls: AtomicUsize::new(0),
+        };
+        let out3 = process_page_with_ops(
+            PageImage::new(1, 0, screenshot_img, PageSourceMode::Image),
+            &ctx,
+            false,
+            &mut scratch,
+            &ops3,
+        )
+        .unwrap();
+        assert!(out3.tables.is_empty());
     }
 
     #[test]
@@ -8584,5 +9324,883 @@ mod tests {
             out.diagnostics.layout_labels,
             BTreeMap::from([("code".to_owned(), 1usize)])
         );
+    }
+
+    #[test]
+    fn score_orientation_pair_interleaved_shortcircuit_and_opposite_orient_guard() {
+        let cfg = ExtractionConfig {
+            device: DeviceMode::Cpu,
+            ocr_lang: "auto".to_owned(),
+            ..Default::default()
+        };
+        let acc_wrap = cpu_acc_wrap();
+        let en_cfg = resolve_ocr_language_by_name(Some("en"), None).unwrap();
+        let crops_a = vec![
+            RgbImage::from_pixel(120, 32, image::Rgb([10, 10, 10])),
+            RgbImage::from_pixel(120, 32, image::Rgb([10, 10, 10])),
+        ];
+        let crops_b = vec![
+            RgbImage::from_pixel(120, 32, image::Rgb([20, 20, 20])),
+            RgbImage::from_pixel(120, 32, image::Rgb([20, 20, 20])),
+        ];
+        let is_b = |batch: &[RgbImage]| batch.first().is_some_and(|c| c.get_pixel(0, 0)[0] == 20);
+
+        // (a) ["ar", "cyrillic"] stops after ["ARABIC", "ARABIC"] when `ar` scores 0.94 on crops_b
+        //     and records probe_hint_script == Some("ar") WITHOUT locking AutoLangState.
+        let auto_a = Arc::new(AutoLangState::new());
+        let ctx_a = make_cpu_ctx(&cfg, &acc_wrap, Some(Arc::clone(&auto_a)), None);
+        let probed_a: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let (sa, sb) = score_orientation_pair_with_hooks(
+            &crops_a,
+            &crops_b,
+            &ctx_a,
+            &en_cfg,
+            Some(&auto_a),
+            true,
+            false,
+            || (vec!["ar".to_owned(), "cyrillic".to_owned()], vec![]),
+            |lang_cfg, batch, _| {
+                if lang_cfg.lang_rec == "EN" {
+                    return Ok(vec![
+                        OcrRecLine {
+                            text: "??".to_owned(),
+                            confidence: 0.20,
+                        };
+                        batch.len()
+                    ]);
+                }
+                probed_a.lock().unwrap().push(lang_cfg.lang_rec.clone());
+                if lang_cfg.lang_rec == "ARABIC" && is_b(batch) {
+                    return Ok(vec![
+                        OcrRecLine {
+                            text: "الإجمالي الكمية".to_owned(),
+                            confidence: 0.94,
+                        };
+                        batch.len()
+                    ]);
+                }
+                Ok(vec![
+                    OcrRecLine {
+                        text: "?".to_owned(),
+                        confidence: 0.22,
+                    };
+                    batch.len()
+                ])
+            },
+        )
+        .unwrap();
+        assert!(sb >= 0.93 && sb > sa + 0.50);
+        assert_eq!(
+            *probed_a.lock().unwrap(),
+            vec!["ARABIC".to_owned(), "ARABIC".to_owned()]
+        );
+        assert_eq!(auto_a.probe_hint_script().as_deref(), Some("ar"));
+        assert!(!auto_a.is_locked());
+
+        // (b) Opposite-orientation guard: v6 (0.78, 0.20) + cyrillic (0.50, 0.80) has
+        //     |0.78 - 0.80| = 0.02 < 0.18 -> MUST NOT prematurely short-circuit -> continues to
+        //     `ar` (0.20, 0.97) -> returns (0.78, 0.97) and probe_hint_script == Some("ar").
+        let auto_b = Arc::new(AutoLangState::new());
+        let ctx_b = make_cpu_ctx(&cfg, &acc_wrap, Some(Arc::clone(&auto_b)), None);
+        let probed_b: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let (sa2, sb2) = score_orientation_pair_with_hooks(
+            &crops_a,
+            &crops_b,
+            &ctx_b,
+            &en_cfg,
+            Some(&auto_b),
+            true,
+            false,
+            || (vec!["cyrillic".to_owned(), "ar".to_owned()], vec![]),
+            |lang_cfg, batch, _| {
+                if lang_cfg.lang_rec == "EN" {
+                    let conf = if is_b(batch) { 0.20 } else { 0.78 };
+                    return Ok(vec![
+                        OcrRecLine {
+                            text: "Revenue".to_owned(),
+                            confidence: conf,
+                        };
+                        batch.len()
+                    ]);
+                }
+                probed_b.lock().unwrap().push(lang_cfg.lang_rec.clone());
+                if lang_cfg.lang_rec == "CYRILLIC" {
+                    let conf = if is_b(batch) { 0.80 } else { 0.50 };
+                    return Ok(vec![
+                        OcrRecLine {
+                            text: "Наименование Сумма".to_owned(),
+                            confidence: conf,
+                        };
+                        batch.len()
+                    ]);
+                }
+                if lang_cfg.lang_rec == "ARABIC" {
+                    let conf = if is_b(batch) { 0.97 } else { 0.20 };
+                    return Ok(vec![
+                        OcrRecLine {
+                            text: "الإجمالي الكمية".to_owned(),
+                            confidence: conf,
+                        };
+                        batch.len()
+                    ]);
+                }
+                Ok(vec![
+                    OcrRecLine {
+                        text: String::new(),
+                        confidence: 0.0,
+                    };
+                    batch.len()
+                ])
+            },
+        )
+        .unwrap();
+        assert!((sa2 - 0.78).abs() < 1e-3, "expected sa2=0.78, got {sa2}");
+        assert!((sb2 - 0.97).abs() < 1e-3, "expected sb2=0.97, got {sb2}");
+        assert_eq!(
+            *probed_b.lock().unwrap(),
+            vec![
+                "CYRILLIC".to_owned(),
+                "CYRILLIC".to_owned(),
+                "ARABIC".to_owned(),
+                "ARABIC".to_owned(),
+            ]
+        );
+        assert_eq!(auto_b.probe_hint_script().as_deref(), Some("ar"));
+        assert!(!auto_b.is_locked());
+    }
+
+    #[test]
+    fn orig_page_verification_clones_auto_state_and_cannot_poison_rot_fallback() {
+        let en_cfg = resolve_ocr_language_by_name(Some("en"), None).unwrap();
+        let he_cfg = resolve_ocr_language_by_name(Some("he"), None).unwrap();
+
+        struct OrigVerifyOps {
+            en_cfg: ResolvedOcrLanguage,
+            he_cfg: ResolvedOcrLanguage,
+            orig_wins: bool,
+        }
+        impl PageFlowOps for OrigVerifyOps {
+            fn predict_orientation(
+                &self,
+                _rgb: &RgbImage,
+                _ctx: &PipelineContext<'_>,
+            ) -> Result<OrientationPrediction> {
+                Ok(OrientationPrediction {
+                    angle_deg: 90,
+                    rotate_cw_to_upright: 270,
+                    confidence: 0.92,
+                })
+            }
+            fn detect_layout(
+                &self,
+                rgb: &RgbImage,
+                _ctx: &PipelineContext<'_>,
+            ) -> Result<PageLayoutResult> {
+                let (w, h) = rgb.dimensions();
+                // Large `code` box triggers zero-table fallback on whichever orientation reaches it.
+                Ok(PageLayoutResult {
+                    regions: vec![LayoutRegion {
+                        label: "code".to_owned(),
+                        score: 0.75,
+                        x1: 40.0,
+                        y1: 40.0,
+                        x2: (w - 40) as f32,
+                        y2: (h - 40) as f32,
+                    }],
+                    tables: Vec::new(),
+                    pictures: Vec::new(),
+                    captions: Vec::new(),
+                })
+            }
+            fn dispatch_selective_ocr(
+                &self,
+                work_page: &PageImage,
+                ctx: &PipelineContext<'_>,
+                _grids: &[DetectedGrid],
+                _detect_borderless: bool,
+                _crop_box: Option<RoiRect>,
+                _orientation_probe: Option<&mut Option<i32>>,
+                _cached_upgrade: &mut Option<(PageImage, f32, f32, f32, f32)>,
+            ) -> Result<Vec<OcrToken>> {
+                // rot_fallback runs on rotated 270° page -> must see clean unlocked auto state!
+                assert_eq!(work_page.rotation_angle, 270);
+                let auto = ctx.auto_state.as_ref().unwrap();
+                assert!(!auto.is_locked());
+                assert!(!auto.is_uncertain());
+                auto.set_test_state(
+                    Some(self.he_cfg.clone()),
+                    Some("he".to_owned()),
+                    true,
+                    false,
+                    0,
+                );
+                Ok(vec![
+                    OcrToken::new("Item", 90.0, 140.0, 190.0, 170.0),
+                    OcrToken::new("Price", 560.0, 140.0, 680.0, 170.0),
+                    OcrToken::new("Coffee", 90.0, 200.0, 220.0, 230.0),
+                    OcrToken::new("4.50", 575.0, 200.0, 680.0, 230.0),
+                    OcrToken::new("Tea", 90.0, 260.0, 180.0, 290.0),
+                    OcrToken::new("3.00", 575.0, 260.0, 680.0, 290.0),
+                ])
+            }
+            fn extract_regions(
+                &self,
+                work_page: &PageImage,
+                _work_gray: &GrayImage,
+                ctx: &PipelineContext<'_>,
+                _layout_res: &PageLayoutResult,
+                _bordered_grids: &[DetectedGrid],
+                _use_native_layer: bool,
+                _allow_ocr: bool,
+                _orientation_probe: Option<&mut Option<i32>>,
+                _diag: &mut PageDiagnostics,
+                _scratch: &mut BorderedScratch,
+            ) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)> {
+                let auto = ctx.auto_state.as_ref().unwrap();
+                if work_page.rotation_angle == 0 {
+                    if self.orig_wins {
+                        auto.set_test_state(
+                            Some(self.en_cfg.clone()),
+                            Some("en".to_owned()),
+                            true,
+                            false,
+                            0,
+                        );
+                        let tbl = ExtractedTable::new(
+                            1,
+                            1,
+                            vec![vec!["K".into(), "V".into()], vec!["a".into(), "1".into()]],
+                        );
+                        return Ok((vec![tbl], true, None));
+                    }
+                    // Mis-oriented 0° pass locks its cloned auto to "en" (uncertain=true) and returns [].
+                    auto.set_test_state(
+                        Some(self.en_cfg.clone()),
+                        Some("en".to_owned()),
+                        true,
+                        true,
+                        3,
+                    );
+                    return Ok((Vec::new(), true, None));
+                }
+                Ok((Vec::new(), false, None))
+            }
+        }
+
+        let cfg = ExtractionConfig {
+            device: DeviceMode::Cpu,
+            ocr_lang: "auto".to_owned(),
+            layout: LayoutMode::Auto,
+            borderless_tables: true,
+            auto_rotate: true,
+            deskew: false,
+            workers: 1,
+            ..Default::default()
+        };
+        let acc_wrap = cpu_acc_wrap();
+        let mut scratch = BorderedScratch::default();
+
+        // Case 1: 0° verification returns [] while poisoning its clone -> 270° rot_fallback sees
+        //         clean unlocked auto, locks "he" (!uncertain), and commits "he" to shared_auto.
+        let shared_auto1 = Arc::new(AutoLangState::new());
+        let ctx1 = make_cpu_ctx(&cfg, &acc_wrap, Some(Arc::clone(&shared_auto1)), None);
+        let ops1 = OrigVerifyOps {
+            en_cfg: en_cfg.clone(),
+            he_cfg: he_cfg.clone(),
+            orig_wins: false,
+        };
+        let out1 = process_page_with_ops(
+            PageImage::new(1, 0, make_non_blank_rgb(600, 800), PageSourceMode::Image),
+            &ctx1,
+            false,
+            &mut scratch,
+            &ops1,
+        )
+        .unwrap();
+        assert_eq!(out1.tables.len(), 1);
+        assert_eq!(out1.rotated_angle, Some(270));
+        assert!(shared_auto1.is_locked());
+        assert_eq!(shared_auto1.detected_code().as_deref(), Some("he"));
+        assert!(!shared_auto1.is_uncertain());
+
+        // Case 2: Mirror check when 0° wins -> commits orig_auto ("en", !uncertain) to shared_auto.
+        let shared_auto2 = Arc::new(AutoLangState::new());
+        let ctx2 = make_cpu_ctx(&cfg, &acc_wrap, Some(Arc::clone(&shared_auto2)), None);
+        let ops2 = OrigVerifyOps {
+            en_cfg,
+            he_cfg,
+            orig_wins: true,
+        };
+        let out2 = process_page_with_ops(
+            PageImage::new(1, 0, make_non_blank_rgb(600, 800), PageSourceMode::Image),
+            &ctx2,
+            false,
+            &mut scratch,
+            &ops2,
+        )
+        .unwrap();
+        assert_eq!(out2.tables.len(), 1);
+        assert_eq!(out2.rotated_angle, None);
+        assert!(shared_auto2.is_locked());
+        assert_eq!(shared_auto2.detected_code().as_deref(), Some("en"));
+        assert!(!shared_auto2.is_uncertain());
+    }
+
+    #[test]
+    fn category3_hybrid_zero_table_fallback_diagnostics_reset_and_upright_fallback() {
+        let receipt_tokens = || {
+            vec![
+                OcrToken::new("Item", 90.0, 140.0, 190.0, 170.0),
+                OcrToken::new("Price", 560.0, 140.0, 680.0, 170.0),
+                OcrToken::new("Coffee", 90.0, 200.0, 220.0, 230.0),
+                OcrToken::new("$4.50", 575.0, 200.0, 680.0, 230.0),
+                OcrToken::new("Muffin", 90.0, 260.0, 220.0, 290.0),
+                OcrToken::new("$3.25", 575.0, 260.0, 680.0, 290.0),
+                OcrToken::new("Total", 90.0, 320.0, 200.0, 350.0),
+                OcrToken::new("$7.75", 575.0, 320.0, 680.0, 350.0),
+            ]
+        };
+
+        let make_hybrid_bates_page = || {
+            let mut p = PageImage::new(1, 0, make_non_blank_rgb(800, 1000), PageSourceMode::Render);
+            p.has_native_text = true;
+            p.has_raster_scan = true;
+            p.native_tokens = Some(vec![OcrToken::new("BATES-001", 620.0, 940.0, 770.0, 970.0)]);
+            p
+        };
+
+        let cfg = ExtractionConfig {
+            device: DeviceMode::Cpu,
+            ocr_lang: "en".to_owned(),
+            layout: LayoutMode::Auto,
+            borderless_tables: true,
+            auto_rotate: true,
+            deskew: false,
+            workers: 1,
+            ..Default::default()
+        };
+        let acc_wrap = cpu_acc_wrap();
+        let ctx = make_cpu_ctx(&cfg, &acc_wrap, None, None);
+        let mut scratch = BorderedScratch::default();
+
+        // (a) Category 3 Bates-stamped receipt runs zero-table fallback (used_native==false, zero_table_fallback==true).
+        {
+            struct BatesReceiptOps {
+                tokens: Vec<OcrToken>,
+            }
+            impl PageFlowOps for BatesReceiptOps {
+                fn predict_orientation(
+                    &self,
+                    _rgb: &RgbImage,
+                    _ctx: &PipelineContext<'_>,
+                ) -> Result<OrientationPrediction> {
+                    Ok(OrientationPrediction {
+                        angle_deg: 0,
+                        rotate_cw_to_upright: 0,
+                        confidence: 0.96,
+                    })
+                }
+                fn detect_layout(
+                    &self,
+                    _rgb: &RgbImage,
+                    _ctx: &PipelineContext<'_>,
+                ) -> Result<PageLayoutResult> {
+                    Ok(PageLayoutResult {
+                        regions: vec![LayoutRegion {
+                            label: "code".to_owned(),
+                            score: 0.72,
+                            x1: 50.0,
+                            y1: 100.0,
+                            x2: 750.0,
+                            y2: 880.0,
+                        }],
+                        tables: Vec::new(),
+                        pictures: Vec::new(),
+                        captions: Vec::new(),
+                    })
+                }
+                fn dispatch_selective_ocr(
+                    &self,
+                    _work_page: &PageImage,
+                    _ctx: &PipelineContext<'_>,
+                    _grids: &[DetectedGrid],
+                    _detect_borderless: bool,
+                    _crop_box: Option<RoiRect>,
+                    _orientation_probe: Option<&mut Option<i32>>,
+                    _cached_upgrade: &mut Option<(PageImage, f32, f32, f32, f32)>,
+                ) -> Result<Vec<OcrToken>> {
+                    Ok(self.tokens.clone())
+                }
+                fn extract_regions(
+                    &self,
+                    work_page: &PageImage,
+                    work_gray: &GrayImage,
+                    ctx: &PipelineContext<'_>,
+                    layout_res: &PageLayoutResult,
+                    bordered_grids: &[DetectedGrid],
+                    use_native_layer: bool,
+                    allow_ocr: bool,
+                    orientation_probe: Option<&mut Option<i32>>,
+                    diag: &mut PageDiagnostics,
+                    scratch: &mut BorderedScratch,
+                ) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)> {
+                    extract_layout_regions_and_grids_with_ops(
+                        work_page,
+                        work_gray,
+                        ctx,
+                        layout_res,
+                        bordered_grids,
+                        use_native_layer,
+                        allow_ocr,
+                        orientation_probe,
+                        diag,
+                        scratch,
+                        &PageFlowOcrAdapter(self),
+                    )
+                }
+            }
+            let out_a = process_page_with_ops(
+                make_hybrid_bates_page(),
+                &ctx,
+                false,
+                &mut scratch,
+                &BatesReceiptOps {
+                    tokens: receipt_tokens(),
+                },
+            )
+            .unwrap();
+            assert!(!out_a.used_native);
+            assert!(out_a.diagnostics.zero_table_fallback);
+            assert_eq!(out_a.tables.len(), 1);
+            assert_eq!(out_a.tables[0].rows.len(), 4);
+        }
+
+        // (b) Category 3 misrotated where 0° fallback recovers native table resets diagnostics
+        //     (rotated_angle==None, used_native==true, ocr_invoked==false, ocr_token_count==0,
+        //     layout_labels=={"text": 1}).
+        {
+            struct Cat3NativeResetOps;
+            impl PageFlowOps for Cat3NativeResetOps {
+                fn predict_orientation(
+                    &self,
+                    _rgb: &RgbImage,
+                    _ctx: &PipelineContext<'_>,
+                ) -> Result<OrientationPrediction> {
+                    Ok(OrientationPrediction {
+                        angle_deg: 90,
+                        rotate_cw_to_upright: 270,
+                        confidence: 0.92,
+                    })
+                }
+                fn detect_layout(
+                    &self,
+                    rgb: &RgbImage,
+                    _ctx: &PipelineContext<'_>,
+                ) -> Result<PageLayoutResult> {
+                    let lbl = if rgb.dimensions() == (800, 1000) {
+                        "text"
+                    } else {
+                        "section_header"
+                    };
+                    Ok(PageLayoutResult {
+                        regions: vec![LayoutRegion {
+                            label: lbl.to_owned(),
+                            score: 0.88,
+                            x1: 50.0,
+                            y1: 50.0,
+                            x2: 500.0,
+                            y2: 200.0,
+                        }],
+                        tables: Vec::new(),
+                        pictures: Vec::new(),
+                        captions: Vec::new(),
+                    })
+                }
+                fn extract_regions(
+                    &self,
+                    work_page: &PageImage,
+                    _work_gray: &GrayImage,
+                    _ctx: &PipelineContext<'_>,
+                    _layout_res: &PageLayoutResult,
+                    _bordered_grids: &[DetectedGrid],
+                    _use_native_layer: bool,
+                    _allow_ocr: bool,
+                    _orientation_probe: Option<&mut Option<i32>>,
+                    diag: &mut PageDiagnostics,
+                    _scratch: &mut BorderedScratch,
+                ) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)> {
+                    if work_page.rotation_angle != 0 {
+                        // Discarded rotated pass ran OCR and emitted tokens.
+                        diag.ocr_invoked = true;
+                        diag.ocr_token_count = 15;
+                        return Ok((Vec::new(), true, None));
+                    }
+                    // 0° recovery extracts natively without OCR.
+                    let tbl = ExtractedTable::new(
+                        1,
+                        1,
+                        vec![vec!["K".into(), "V".into()], vec!["a".into(), "1".into()]],
+                    );
+                    Ok((vec![tbl], false, None))
+                }
+            }
+            let out_b = process_page_with_ops(
+                make_hybrid_bates_page(),
+                &ctx,
+                false,
+                &mut scratch,
+                &Cat3NativeResetOps,
+            )
+            .unwrap();
+            assert_eq!(out_b.rotated_angle, None);
+            assert!(out_b.used_native);
+            assert!(!out_b.diagnostics.ocr_invoked);
+            assert_eq!(out_b.diagnostics.ocr_token_count, 0);
+            assert_eq!(
+                out_b.diagnostics.layout_labels,
+                BTreeMap::from([("text".to_owned(), 1usize)])
+            );
+        }
+
+        // (c) Category 3 misrotated where 0° OCR finds 0 tables clears stale rotated_angle == None.
+        {
+            struct Cat3ZeroBothOps;
+            impl PageFlowOps for Cat3ZeroBothOps {
+                fn predict_orientation(
+                    &self,
+                    _rgb: &RgbImage,
+                    _ctx: &PipelineContext<'_>,
+                ) -> Result<OrientationPrediction> {
+                    Ok(OrientationPrediction {
+                        angle_deg: 90,
+                        rotate_cw_to_upright: 270,
+                        confidence: 0.92,
+                    })
+                }
+                fn detect_layout(
+                    &self,
+                    _rgb: &RgbImage,
+                    _ctx: &PipelineContext<'_>,
+                ) -> Result<PageLayoutResult> {
+                    Ok(PageLayoutResult::default())
+                }
+                fn extract_regions(
+                    &self,
+                    _work_page: &PageImage,
+                    _work_gray: &GrayImage,
+                    _ctx: &PipelineContext<'_>,
+                    _layout_res: &PageLayoutResult,
+                    _bordered_grids: &[DetectedGrid],
+                    _use_native_layer: bool,
+                    _allow_ocr: bool,
+                    _orientation_probe: Option<&mut Option<i32>>,
+                    diag: &mut PageDiagnostics,
+                    _scratch: &mut BorderedScratch,
+                ) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)> {
+                    diag.ocr_invoked = true;
+                    Ok((Vec::new(), true, None))
+                }
+            }
+            let out_c = process_page_with_ops(
+                make_hybrid_bates_page(),
+                &ctx,
+                false,
+                &mut scratch,
+                &Cat3ZeroBothOps,
+            )
+            .unwrap();
+            assert!(out_c.tables.is_empty());
+            assert_eq!(out_c.rotated_angle, None);
+            assert!(out_c.diagnostics.ocr_invoked);
+        }
+
+        // (d) run_ocr_orientation_fallback_with_ops upright (doc_ori < 0.70, rot_cw == None)
+        //     invokes zero-table fallback and recovers a 4-row 2-col receipt!
+        {
+            struct UprightFallbackOps {
+                tokens: Vec<OcrToken>,
+            }
+            impl PageFlowOps for UprightFallbackOps {
+                fn predict_orientation(
+                    &self,
+                    _rgb: &RgbImage,
+                    _ctx: &PipelineContext<'_>,
+                ) -> Result<OrientationPrediction> {
+                    Ok(OrientationPrediction {
+                        angle_deg: 0,
+                        rotate_cw_to_upright: 0,
+                        confidence: 0.41,
+                    })
+                }
+                fn detect_layout(
+                    &self,
+                    _rgb: &RgbImage,
+                    _ctx: &PipelineContext<'_>,
+                ) -> Result<PageLayoutResult> {
+                    Ok(PageLayoutResult {
+                        regions: vec![LayoutRegion {
+                            label: "code".to_owned(),
+                            score: 0.70,
+                            x1: 50.0,
+                            y1: 100.0,
+                            x2: 750.0,
+                            y2: 880.0,
+                        }],
+                        tables: Vec::new(),
+                        pictures: Vec::new(),
+                        captions: Vec::new(),
+                    })
+                }
+                fn dispatch_selective_ocr(
+                    &self,
+                    _work_page: &PageImage,
+                    _ctx: &PipelineContext<'_>,
+                    _grids: &[DetectedGrid],
+                    _detect_borderless: bool,
+                    crop_box: Option<RoiRect>,
+                    _orientation_probe: Option<&mut Option<i32>>,
+                    _cached_upgrade: &mut Option<(PageImage, f32, f32, f32, f32)>,
+                ) -> Result<Vec<OcrToken>> {
+                    // Full-page orientation probe (`crop_box == None`) finds 3 single-column
+                    // non-tabular lines (rot_cw == None, 0 full-page tables); zero-table fallback
+                    // then crops the `code` ROI (`crop_box.is_some()`) and recovers the receipt!
+                    if crop_box.is_none() {
+                        return Ok(vec![
+                            OcrToken::new("STORE RECEIPT", 60.0, 40.0, 320.0, 70.0),
+                            OcrToken::new("MAIN STREET", 60.0, 120.0, 320.0, 150.0),
+                            OcrToken::new("THANK YOU", 60.0, 200.0, 320.0, 230.0),
+                        ]);
+                    }
+                    Ok(self.tokens.clone())
+                }
+                fn extract_regions(
+                    &self,
+                    _work_page: &PageImage,
+                    _work_gray: &GrayImage,
+                    _ctx: &PipelineContext<'_>,
+                    _layout_res: &PageLayoutResult,
+                    _bordered_grids: &[DetectedGrid],
+                    _use_native_layer: bool,
+                    _allow_ocr: bool,
+                    _orientation_probe: Option<&mut Option<i32>>,
+                    _diag: &mut PageDiagnostics,
+                    _scratch: &mut BorderedScratch,
+                ) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)> {
+                    Ok((Vec::new(), false, None))
+                }
+            }
+            let out_d = process_page_with_ops(
+                PageImage::new(1, 0, make_non_blank_rgb(800, 1000), PageSourceMode::Image),
+                &ctx,
+                false,
+                &mut scratch,
+                &UprightFallbackOps {
+                    tokens: receipt_tokens(),
+                },
+            )
+            .unwrap();
+            assert_eq!(out_d.rotated_angle, None);
+            assert!(out_d.diagnostics.zero_table_fallback);
+            assert_eq!(out_d.tables.len(), 1);
+            assert_eq!(
+                out_d.tables[0].rows,
+                vec![
+                    vec!["Item", "Price"],
+                    vec!["Coffee", "$4.50"],
+                    vec!["Muffin", "$3.25"],
+                    vec!["Total", "$7.75"],
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn result_accumulator_multi_strip_unique_page_counts() {
+        let cfg = ExtractionConfig::default();
+        let mut acc = ResultAccumulator::new(&cfg, false, "multi_strip".to_owned());
+
+        // 2 logical pages x 5 strips each; strip 0 of page 2 used native while strips 1..4 used OCR.
+        for page_number in 1..=2usize {
+            for image_index in 0..5usize {
+                let used_native = page_number == 2 && image_index == 0;
+                let tbl = ExtractedTable::new(
+                    page_number,
+                    1,
+                    vec![
+                        vec!["ColA".into(), "ColB".into()],
+                        vec![format!("p{page_number}_s{image_index}"), "1".into()],
+                    ],
+                );
+                acc.record_ordered(PageOutcome {
+                    page_number,
+                    image_index,
+                    tables: vec![tbl],
+                    used_native,
+                    layout_used: true,
+                    rotated_angle: None,
+                    debug_image: None,
+                    diagnostics: PageDiagnostics {
+                        layout_labels: BTreeMap::from([("table".to_owned(), 1)]),
+                        ocr_invoked: !used_native,
+                        ocr_token_count: if used_native { 0 } else { 4 },
+                        zero_table_fallback: false,
+                        borderless_prose_rejected: 0,
+                    },
+                })
+                .unwrap();
+            }
+        }
+
+        let native_only = acc
+            .native_text_page_set
+            .difference(&acc.ocr_page_set)
+            .count();
+        assert_eq!(acc.ocr_page_set.len(), 2);
+        assert_eq!(native_only, 0);
+        assert_eq!(acc.layout_page_set.len(), 2);
+        assert_eq!(acc.ocr_invoked_page_set.len(), 2);
+        assert_eq!(acc.raw_tables.len(), 10);
+        let order: Vec<(usize, usize)> = acc
+            .raw_tables
+            .iter()
+            .map(|t| (t.page_number, t.image_index))
+            .collect();
+        let expected: Vec<(usize, usize)> =
+            (1..=2).flat_map(|p| (0..5).map(move |s| (p, s))).collect();
+        assert_eq!(order, expected);
+    }
+
+    #[test]
+    fn standalone_verification_gates_boundaries() {
+        let mk_group = |slug: &str,
+                        rows: Vec<Vec<String>>,
+                        cell_confidences: Option<Vec<Vec<Option<f32>>>>|
+         -> TableGroup {
+            let num_cols = rows.first().map_or(0, Vec::len);
+            let schema = crate::models::TableSchema {
+                has_header: false,
+                headers: (0..num_cols).map(|i| format!("c{i}")).collect(),
+                normalized_headers: (0..num_cols).map(|i| format!("c{i}")).collect(),
+                num_columns: num_cols,
+                column_types: vec![crate::models::ColumnType::Text; num_cols],
+                column_x_spans: None,
+                title: None,
+            };
+            TableGroup {
+                group_id: 1,
+                slug: slug.to_owned(),
+                schema,
+                rows,
+                sources: Vec::new(),
+                cell_confidences,
+            }
+        };
+
+        // 1. Mean confidence < 0.75 (4 cells @ 0.72) -> triggers low-confidence failure.
+        {
+            let g = mk_group(
+                "low_mean",
+                vec![vec!["a".into(), "b".into()], vec!["c".into(), "d".into()]],
+                Some(vec![
+                    vec![Some(0.72), Some(0.72)],
+                    vec![Some(0.72), Some(0.72)],
+                ]),
+            );
+            let mut warnings = Vec::new();
+            let fails = collect_quality_warnings(&[], &[g], &mut warnings);
+            assert_eq!(fails.len(), 1);
+            assert!(fails[0].contains("low-confidence OCR cell"));
+            assert_eq!(warnings, fails);
+        }
+
+        // 2. Tail gate: >= 15% of cells < 0.70 with low_70 >= 2 (2/10 = 20%, mean = 0.89 >= 0.75) -> triggers!
+        {
+            let rows = vec![vec!["x".into(), "y".into()]; 5];
+            let mut confs = vec![vec![Some(0.95), Some(0.95)]; 5];
+            confs[0][0] = Some(0.65);
+            confs[1][0] = Some(0.65);
+            let g = mk_group("tail_gate", rows, Some(confs));
+            let mut warnings = Vec::new();
+            let fails = collect_quality_warnings(&[], &[g], &mut warnings);
+            assert_eq!(fails.len(), 1);
+            assert!(fails[0].contains("low-confidence OCR cell"));
+        }
+
+        // 3. Sparse gate: 3/12 populated (25% < 45%, total_cells >= 8) with high conf -> triggers sparse failure.
+        {
+            let rows = vec![
+                vec!["a".into(), "".into(), "".into()],
+                vec!["b".into(), "".into(), "".into()],
+                vec!["c".into(), "".into(), "".into()],
+                vec!["".into(), "".into(), "".into()],
+            ];
+            let confs = vec![
+                vec![Some(0.95), None, None],
+                vec![Some(0.95), None, None],
+                vec![Some(0.95), None, None],
+                vec![None, None, None],
+            ];
+            let g = mk_group("sparse_tbl", rows, Some(confs));
+            let mut warnings = Vec::new();
+            let fails = collect_quality_warnings(&[], &[g], &mut warnings);
+            assert_eq!(fails.len(), 1);
+            assert!(fails[0].contains("sparsely populated (3/12 cells)"));
+        }
+
+        // 4. Boundary passes: confs.len() == 3 (< 4), total_cells == 6 (< 8), cell_confidences == None,
+        //    and 4/8 == 50% (>= 45%) @ 0.80 -> ZERO failures.
+        {
+            let g_small_confs = mk_group(
+                "small_confs",
+                vec![vec!["a".into(), "b".into()], vec!["c".into(), "".into()]],
+                Some(vec![vec![Some(0.40), Some(0.40)], vec![Some(0.40), None]]),
+            );
+            let g_small_total = mk_group(
+                "small_total",
+                vec![
+                    vec!["a".into(), "".into()],
+                    vec!["".into(), "".into()],
+                    vec!["".into(), "".into()],
+                ],
+                Some(vec![
+                    vec![Some(0.95), None],
+                    vec![None, None],
+                    vec![None, None],
+                ]),
+            );
+            let g_native = mk_group(
+                "native_sparse",
+                vec![
+                    vec!["a".into(), "".into()],
+                    vec!["".into(), "".into()],
+                    vec!["".into(), "".into()],
+                    vec!["".into(), "".into()],
+                ],
+                None,
+            );
+            let g_half_ok = mk_group(
+                "half_ok",
+                vec![
+                    vec!["a".into(), "b".into()],
+                    vec!["c".into(), "d".into()],
+                    vec!["".into(), "".into()],
+                    vec!["".into(), "".into()],
+                ],
+                Some(vec![
+                    vec![Some(0.80), Some(0.80)],
+                    vec![Some(0.80), Some(0.80)],
+                    vec![None, None],
+                    vec![None, None],
+                ]),
+            );
+            let mut warnings = Vec::new();
+            let fails = collect_quality_warnings(
+                &[],
+                &[g_small_confs, g_small_total, g_native, g_half_ok],
+                &mut warnings,
+            );
+            assert!(fails.is_empty(), "expected 0 failures, got {fails:?}");
+            assert!(warnings.is_empty());
+        }
     }
 }

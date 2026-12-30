@@ -1,6 +1,6 @@
 //! RFC 4180 CSV, ZIP archive, JSON manifest export, European number normalization, and CWE-1236 formula sanitization.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -17,6 +17,10 @@ use crate::models::{
 };
 
 const MAX_NORMALIZE_LEN: usize = 96;
+/// Maximum UTF-8 byte length for sanitized export filename stems.
+pub const MAX_EXPORT_STEM_BYTES: usize = 150;
+/// Maximum UTF-8 byte length for sanitized table-group filename slugs.
+pub const MAX_EXPORT_SLUG_BYTES: usize = 80;
 
 const SINGLE_CURR_CHARS: &[char] = &['$', '€', '£', '¥', '₹', '₪', '₽', '₴', '₩', '₺'];
 
@@ -540,21 +544,23 @@ pub fn sanitize_csv_cell(value: &str, formula_guard: FormulaGuardMode) -> String
     let Some(first) = value.chars().next() else {
         return value.to_owned();
     };
-    if !matches!(first, '=' | '+' | '-' | '@' | ' ' | '\t' | '\r' | '\n') {
+    let is_formula_ws = |c: char| c.is_whitespace() || matches!(c, '\u{feff}' | '\x1c'..='\x1f');
+    let first_is_trigger = matches!(first, '=' | '+' | '-' | '@' | '\t' | '\r');
+    if !(first_is_trigger || is_formula_ws(first)) {
         return value.to_owned();
     }
-    let starts_trigger = if matches!(first, '=' | '+' | '-' | '@' | '\t' | '\r') {
+    let starts_trigger = if first_is_trigger {
         true
     } else {
         value
-            .trim_start_matches([' ', '\t', '\r', '\n'])
+            .trim_start_matches(is_formula_ws)
             .starts_with(['=', '+', '-', '@'])
     };
     if !starts_trigger {
         return value.to_owned();
     }
     if formula_guard == FormulaGuardMode::NonNumeric
-        && !matches!(first, '\t' | '\r' | '\n')
+        && matches!(first, '+' | '-' | ' ')
         && matches_signed_number(value.trim_start_matches(' '))
     {
         return value.to_owned();
@@ -562,7 +568,49 @@ pub fn sanitize_csv_cell(value: &str, formula_guard: FormulaGuardMode) -> String
     format!("'{value}")
 }
 
-/// Compute a sanitized, traversal-safe export filename stem for `source_pdf` or `stem_override`.
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &text[..end]
+}
+
+fn sanitize_filename_component(raw: &str, fallback: &str, max_bytes: usize) -> String {
+    let normalized_sep = raw.replace('\\', "/");
+    let leaf = normalized_sep
+        .split('/')
+        .rfind(|seg| !seg.is_empty())
+        .unwrap_or("");
+
+    let mut collapsed = String::with_capacity(leaf.len());
+    let mut prev_unsafe = false;
+    for ch in leaf.chars() {
+        if ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-') {
+            collapsed.push(ch);
+            prev_unsafe = false;
+        } else if !prev_unsafe {
+            collapsed.push('_');
+            prev_unsafe = true;
+        }
+    }
+    let trimmed = collapsed.trim_matches(['.', '_']);
+    let bounded = truncate_utf8_bytes(trimmed, max_bytes).trim_matches(['.', '_']);
+    if bounded.is_empty() || bounded == "." || bounded == ".." {
+        fallback.to_owned()
+    } else {
+        bounded.to_owned()
+    }
+}
+
+/// Compute a sanitized, traversal-safe, byte-bounded export filename stem for `source_pdf` or `stem_override`.
 pub fn safe_export_stem(stem_override: Option<&str>, source_pdf: &Path) -> String {
     let raw: String = if let Some(override_str) = stem_override.filter(|s| !s.trim().is_empty()) {
         override_str.to_owned()
@@ -584,29 +632,102 @@ pub fn safe_export_stem(stem_override: Option<&str>, source_pdf: &Path) -> Strin
             .unwrap_or_default()
     };
 
-    let normalized_sep = raw.replace('\\', "/");
-    let leaf = normalized_sep
-        .split('/')
-        .rfind(|seg| !seg.is_empty())
-        .unwrap_or("");
+    sanitize_filename_component(&raw, "output", MAX_EXPORT_STEM_BYTES)
+}
 
-    let mut collapsed = String::with_capacity(leaf.len());
-    let mut prev_unsafe = false;
-    for ch in leaf.chars() {
-        if ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-') {
-            collapsed.push(ch);
-            prev_unsafe = false;
-        } else if !prev_unsafe {
-            collapsed.push('_');
-            prev_unsafe = true;
-        }
+/// Return a filesystem- and archive-safe, byte-bounded slug component for a [`TableGroup`].
+pub fn safe_group_slug(slug: &str, group_id: usize) -> String {
+    let fallback = format!("table_{group_id:02}");
+    sanitize_filename_component(slug, &fallback, MAX_EXPORT_SLUG_BYTES)
+}
+
+/// Append `_{suffix}` to `base_stem` while keeping the result within [`MAX_EXPORT_STEM_BYTES`].
+pub fn append_stem_suffix(base_stem: &str, suffix: usize) -> String {
+    let tag = format!("_{suffix}");
+    let budget = MAX_EXPORT_STEM_BYTES.saturating_sub(tag.len()).max(1);
+    let prefix = truncate_utf8_bytes(base_stem, budget).trim_end_matches(['.', '_']);
+    let prefix = if prefix.is_empty() { "output" } else { prefix };
+    format!("{prefix}{tag}")
+}
+
+pub(crate) fn validate_archive_member_name(name: &str) -> Result<String> {
+    let leaf_ok = Path::new(name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == name);
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name == "."
+        || name == ".."
+        || !leaf_ok
+    {
+        return Err(PdfToCsvError::Security(format!(
+            "Unsafe export filename: {name:?}"
+        )));
     }
-    let cleaned = collapsed.trim_matches(['.', '_']);
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
-        "output".to_owned()
+    Ok(name.to_owned())
+}
+
+fn unique_export_filename(
+    stem: &str,
+    safe_slug: &str,
+    ext: &str,
+    used: &mut HashSet<String>,
+) -> Result<String> {
+    let mut candidate = format!("{stem}_{safe_slug}{ext}");
+    let mut suffix = 2usize;
+    while used.contains(&candidate.to_lowercase()) {
+        let tag = format!("_{suffix}");
+        let budget = MAX_EXPORT_SLUG_BYTES.saturating_sub(tag.len()).max(1);
+        let short_slug = truncate_utf8_bytes(safe_slug, budget).trim_end_matches(['.', '_']);
+        let short_slug = if short_slug.is_empty() {
+            "table"
+        } else {
+            short_slug
+        };
+        candidate = format!("{stem}_{short_slug}{tag}{ext}");
+        suffix += 1;
+    }
+    used.insert(candidate.to_lowercase());
+    validate_archive_member_name(&candidate)
+}
+
+pub(crate) fn ensure_within_directory(dest: &Path, root_dir: &Path) -> Result<PathBuf> {
+    if let Ok(meta) = fs::symlink_metadata(dest)
+        && meta.file_type().is_symlink()
+    {
+        return Err(PdfToCsvError::Security(format!(
+            "Refusing to write to symlink path: {}",
+            dest.display()
+        )));
+    }
+    let resolved_root = fs::canonicalize(root_dir)?;
+    let resolved_dest = if dest.exists() {
+        fs::canonicalize(dest)?
     } else {
-        cleaned.to_owned()
+        let parent = dest.parent().ok_or_else(|| {
+            PdfToCsvError::Security(format!(
+                "Export path escapes target directory: {}",
+                dest.display()
+            ))
+        })?;
+        let fname = dest.file_name().ok_or_else(|| {
+            PdfToCsvError::Security(format!(
+                "Export path escapes target directory: {}",
+                dest.display()
+            ))
+        })?;
+        fs::canonicalize(parent)?.join(fname)
+    };
+    if !resolved_dest.starts_with(&resolved_root) || resolved_dest == resolved_root {
+        return Err(PdfToCsvError::Security(format!(
+            "Export path escapes target directory: {}",
+            dest.display()
+        )));
     }
+    Ok(dest.to_path_buf())
 }
 
 fn guarded_csv_rows(group: &TableGroup, options: &CsvExportOptions) -> Vec<Vec<String>> {
@@ -819,10 +940,12 @@ pub fn export_result(
     let stem = safe_export_stem(options.stem_override.as_deref(), &result.source_pdf);
     let mut csv_files = Vec::with_capacity(result.groups.len());
     let mut csv_name_map = BTreeMap::new();
+    let mut used_filenames: HashSet<String> = HashSet::new();
 
     for group in &result.groups {
-        let filename = format!("{stem}_{}.csv", group.slug);
-        let dest = output_dir.join(&filename);
+        let safe_slug = safe_group_slug(&group.slug, group.group_id);
+        let filename = unique_export_filename(&stem, &safe_slug, ".csv", &mut used_filenames)?;
+        let dest = ensure_within_directory(&output_dir.join(&filename), output_dir)?;
         write_group_csv(group, &dest, &csv_opts)?;
         csv_files.push(dest);
         csv_name_map.insert(group.group_id, filename);
@@ -830,7 +953,8 @@ pub fn export_result(
 
     let manifest = build_manifest(result, Some(&csv_name_map));
     let manifest_path = if options.include_manifest {
-        let path = output_dir.join(format!("{stem}_manifest.json"));
+        let manifest_filename = validate_archive_member_name(&format!("{stem}_manifest.json"))?;
+        let path = ensure_within_directory(&output_dir.join(&manifest_filename), output_dir)?;
         let json_text = serde_json::to_string_pretty(&manifest)
             .map_err(|err| PdfToCsvError::Runtime(err.to_string()))?;
         write_bytes_atomic(&path, json_text.as_bytes())?;
@@ -856,6 +980,7 @@ pub fn export_result_zip_bytes(
     validate_csv_delimiter(csv_opts.delimiter)?;
     let stem = safe_export_stem(options.stem_override.as_deref(), &result.source_pdf);
     let mut csv_name_map = BTreeMap::new();
+    let mut used_filenames: HashSet<String> = HashSet::new();
 
     let mut cursor = Cursor::new(Vec::new());
     {
@@ -864,7 +989,8 @@ pub fn export_result_zip_bytes(
             SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
         for group in &result.groups {
-            let filename = format!("{stem}_{}.csv", group.slug);
+            let safe_slug = safe_group_slug(&group.slug, group.group_id);
+            let filename = unique_export_filename(&stem, &safe_slug, ".csv", &mut used_filenames)?;
             csv_name_map.insert(group.group_id, filename.clone());
             let csv_text = render_group_csv_text(group, &csv_opts)?;
             writer
@@ -875,10 +1001,11 @@ pub fn export_result_zip_bytes(
 
         if options.include_manifest {
             let manifest = build_manifest(result, Some(&csv_name_map));
+            let manifest_member = validate_archive_member_name(&format!("{stem}_manifest.json"))?;
             let json_text = serde_json::to_string_pretty(&manifest)
                 .map_err(|err| PdfToCsvError::Runtime(err.to_string()))?;
             writer
-                .start_file(format!("{stem}_manifest.json"), file_opts)
+                .start_file(&manifest_member, file_opts)
                 .map_err(|err| PdfToCsvError::Runtime(err.to_string()))?;
             writer.write_all(json_text.as_bytes())?;
         }
@@ -897,6 +1024,14 @@ pub fn export_result_zip(
     zip_path: &Path,
     options: &ResultExportOptions,
 ) -> Result<PathBuf> {
+    if let Ok(meta) = fs::symlink_metadata(zip_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(PdfToCsvError::Security(format!(
+            "Refusing to write to symlink path: {}",
+            zip_path.display()
+        )));
+    }
     let bytes = export_result_zip_bytes(result, options)?;
     write_bytes_atomic(zip_path, &bytes)
 }

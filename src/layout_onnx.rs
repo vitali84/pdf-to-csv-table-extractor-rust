@@ -570,18 +570,45 @@ pub fn preprocess_orientation_rgb(rgb: &RgbImage) -> Result<Vec<f32>> {
         ));
     }
 
+    // Center-crop the long axis BEFORE resizing to the exact source window feeding the
+    // 224x224 center crop (+4px bilinear margin), capping resize RAM to ~200 KB even on
+    // extreme aspect ratios like 100000x1.
     let crop_u32 = ORI_CROP_SIZE as u32;
-    let (new_w, new_h) = if w < h {
-        let nh = ((f64::from(h) * f64::from(ORI_RESIZE_SHORT_SIDE) / f64::from(w)).round() as u32)
+    let crop_span_ratio = f64::from(crop_u32 + 4) / f64::from(ORI_RESIZE_SHORT_SIDE);
+    let (cropped_buf, new_w, new_h) = if w < h {
+        let max_src_h = ((f64::from(w) * crop_span_ratio).ceil() as u32).max(1);
+        let (buf, eff_h) = if h > max_src_h {
+            let y0 = (h - max_src_h) / 2;
+            (
+                Some(image::imageops::crop_imm(rgb, 0, y0, w, max_src_h).to_image()),
+                max_src_h,
+            )
+        } else {
+            (None, h)
+        };
+        let nh = ((f64::from(eff_h) * f64::from(ORI_RESIZE_SHORT_SIDE) / f64::from(w)).round()
+            as u32)
             .max(crop_u32);
-        (ORI_RESIZE_SHORT_SIDE, nh)
+        (buf, ORI_RESIZE_SHORT_SIDE, nh)
     } else {
-        let nw = ((f64::from(w) * f64::from(ORI_RESIZE_SHORT_SIDE) / f64::from(h)).round() as u32)
+        let max_src_w = ((f64::from(h) * crop_span_ratio).ceil() as u32).max(1);
+        let (buf, eff_w) = if w > max_src_w {
+            let x0 = (w - max_src_w) / 2;
+            (
+                Some(image::imageops::crop_imm(rgb, x0, 0, max_src_w, h).to_image()),
+                max_src_w,
+            )
+        } else {
+            (None, w)
+        };
+        let nw = ((f64::from(eff_w) * f64::from(ORI_RESIZE_SHORT_SIDE) / f64::from(h)).round()
+            as u32)
             .max(crop_u32);
-        (nw, ORI_RESIZE_SHORT_SIDE)
+        (buf, nw, ORI_RESIZE_SHORT_SIDE)
     };
 
-    let resized = resize_rgb(rgb, new_w, new_h, ResizeFilter::Linear);
+    let src_rgb = cropped_buf.as_ref().unwrap_or(rgb);
+    let resized = resize_rgb(src_rgb, new_w, new_h, ResizeFilter::Linear);
     let left = (new_w - crop_u32) / 2;
     let top = (new_h - crop_u32) / 2;
 
@@ -1269,6 +1296,27 @@ pub fn clear_shared_layout_cache() {
     shared_cache().clear();
 }
 
+fn canonicalize_existing_ancestor(abs: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(abs) {
+        return canon;
+    }
+    let mut missing_tail: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut cur = abs;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            missing_tail.push(name);
+        }
+        if let Ok(mut canon) = fs::canonicalize(parent) {
+            for comp in missing_tail.into_iter().rev() {
+                canon.push(comp);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    abs.to_path_buf()
+}
+
 fn path_cache_key(path: &Path) -> String {
     let abs = crate::download::lexical_normalize_path(
         &std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
@@ -1276,8 +1324,7 @@ fn path_cache_key(path: &Path) -> String {
     if cfg!(windows) {
         abs.to_string_lossy().to_lowercase()
     } else {
-        fs::canonicalize(&abs)
-            .unwrap_or(abs)
+        canonicalize_existing_ancestor(&abs)
             .to_string_lossy()
             .into_owned()
     }
@@ -1307,10 +1354,10 @@ pub fn get_shared_orientation_classifier_for_workers(
         detect_available_cpus(),
         Some(4),
     );
-    let model_path = ensure_layout_model(LayoutModelKey::Ori, lang_dir, override_path)?;
+    let (target_path, _) = resolve_target_model_path(LayoutModelKey::Ori, lang_dir, override_path);
     let cache_key = CacheKey {
         model: CacheModelEntryKey::Ori,
-        path_key: path_cache_key(&model_path),
+        path_key: path_cache_key(&target_path),
         providers: vec![CPU_EP.to_owned()],
         gpu_id: 0,
         strict_device: false,
@@ -1319,6 +1366,7 @@ pub fn get_shared_orientation_classifier_for_workers(
     };
 
     let entry = shared_cache().get_or_create(cache_key, || {
+        let model_path = ensure_layout_model(LayoutModelKey::Ori, lang_dir, override_path)?;
         let clf = OrientationClassifier::new_with_workers(
             &model_path,
             Some(pool_size),
@@ -1386,7 +1434,7 @@ pub fn get_shared_layout_detector_for_workers(
         None,
     );
     let model_key = resolve_layout_model_key(Some(accelerator));
-    let model_path = ensure_layout_model(model_key, lang_dir, override_path)?;
+    let (target_path, _) = resolve_target_model_path(model_key, lang_dir, override_path);
     let gpu_id = if accelerator.use_gpu() {
         accelerator.gpu_id
     } else {
@@ -1394,7 +1442,7 @@ pub fn get_shared_layout_detector_for_workers(
     };
     let cache_key = CacheKey {
         model: CacheModelEntryKey::Layout(model_key),
-        path_key: path_cache_key(&model_path),
+        path_key: path_cache_key(&target_path),
         providers: accelerator.onnx_providers.clone(),
         gpu_id,
         strict_device,
@@ -1403,6 +1451,7 @@ pub fn get_shared_layout_detector_for_workers(
     };
 
     let entry = shared_cache().get_or_create(cache_key, || {
+        let model_path = ensure_layout_model(model_key, lang_dir, override_path)?;
         let det = LayoutDetector::new_with_workers(
             &model_path,
             Some(accelerator),
@@ -1707,5 +1756,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_cache_key_matches_before_and_after_file_creation_with_symlink_ancestor() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_root = tmp.path().join("real_cache");
+        fs::create_dir_all(&real_root).unwrap();
+        let link_root = tmp.path().join("link_cache");
+        symlink(&real_root, &link_root).unwrap();
+
+        let model_via_link = link_root.join("layout").join("pp_lcnet_doc_ori.onnx");
+        let model_via_real = real_root.join("layout").join("pp_lcnet_doc_ori.onnx");
+
+        // Before download (neither `layout/` nor the model file exists yet):
+        let key_before_link = path_cache_key(&model_via_link);
+        let key_before_real = path_cache_key(&model_via_real);
+        assert_eq!(key_before_link, key_before_real);
+
+        // After download creates `layout/` and writes the model file:
+        fs::create_dir_all(model_via_real.parent().unwrap()).unwrap();
+        fs::write(&model_via_real, b"onnx").unwrap();
+        let key_after_link = path_cache_key(&model_via_link);
+        let key_after_real = path_cache_key(&model_via_real);
+        assert_eq!(key_before_link, key_after_link);
+        assert_eq!(key_after_link, key_after_real);
     }
 }

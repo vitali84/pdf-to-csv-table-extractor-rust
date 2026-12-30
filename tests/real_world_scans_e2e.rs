@@ -198,11 +198,25 @@ fn real_world_positive_scans_extract_expected_tables() {
                 "{fixture_name}: zero_table_fallback_pages"
             );
         }
+        let min_tables = spec["min_tables"].as_u64().unwrap() as usize;
+        let min_groups = spec
+            .get("min_groups")
+            .and_then(Value::as_u64)
+            .map_or(min_tables, |v| v as usize);
         assert!(
-            res.groups.len() >= spec["min_tables"].as_u64().unwrap() as usize,
-            "{fixture_name}: got {} groups < min {}",
+            res.groups.len() >= min_groups,
+            "{fixture_name}: got {} groups < min_groups {min_groups}",
             res.groups.len(),
-            spec["min_tables"]
+        );
+        assert!(
+            res.raw_tables.len() >= min_tables,
+            "{fixture_name}: got {} raw_tables < min_tables {min_tables}",
+            res.raw_tables.len(),
+        );
+        let grouped_sources: usize = res.groups.iter().map(|g| g.sources.len()).sum();
+        assert!(
+            grouped_sources >= min_tables,
+            "{fixture_name}: got {grouped_sources} grouped sources < min_tables {min_tables}",
         );
         if let Some(expected_lang) = spec.get("expected_lang").and_then(Value::as_str) {
             assert_eq!(

@@ -366,6 +366,16 @@ fn check_pixel_budget(
 
 fn is_pdf_bytes(data: &[u8]) -> bool {
     let head = &data[..data.len().min(SNIFF_HEAD_LEN)];
+    let trimmed = head
+        .iter()
+        .position(|&b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
+        .map_or(&[][..], |idx| &head[idx..]);
+    if trimmed.starts_with(b"%PDF-") {
+        return true;
+    }
+    if looks_like_image_bytes(head) {
+        return false;
+    }
     head.windows(5).any(|window| window == b"%PDF-")
 }
 
@@ -597,9 +607,13 @@ fn split_tall_rgb_image(
             )));
         }
 
-        let y_target = (y + target_h).min(h);
+        let remaining_slots_after = strip_cap.saturating_sub(strips.len() + 1) as u32;
+        let min_cut_for_cap = h.saturating_sub(remaining_slots_after.saturating_mul(max_dim));
+        let y_target = (y + target_h).max(min_cut_for_cap).min(h);
         let margin = (target_h / 5).clamp(80, 320);
-        let y_lo = (y + 400).max(y_target.saturating_sub(margin));
+        let y_lo = (y + 400)
+            .max(y_target.saturating_sub(margin))
+            .max(min_cut_for_cap);
         let y_hi = h
             .saturating_sub(200)
             .min(y + max_dim)
@@ -621,6 +635,11 @@ fn finalize_raster_pages(
     max_image_dimension: Option<u32>,
     max_strips: Option<usize>,
 ) -> Result<Vec<RgbImage>> {
+    if max_strips == Some(0) {
+        return Err(PdfToCsvError::InvalidConfig(
+            "Image exceeds vertical strip limit (0 strips remaining / max_pages).".to_owned(),
+        ));
+    }
     if let Some(max_dim) = max_image_dimension.filter(|&d| d > 0)
         && is_tall_scrolling_shape(rgb.width(), rgb.height(), max_dim)
     {
@@ -1241,6 +1260,7 @@ pub fn is_pdf_page_pure_digital(page: &PdfPage<'_>) -> bool {
 struct WordAccumulator {
     chars: Vec<char>,
     bbox: Option<[f32; 4]>,
+    prev_raw_box: Option<[f64; 4]>,
     dir: i8, // 0 = undecided, 1 = LTR, -1 = RTL
 }
 
@@ -1266,10 +1286,11 @@ impl WordAccumulator {
             self.chars.clear();
         }
         self.bbox = None;
+        self.prev_raw_box = None;
         self.dir = 0;
     }
 
-    fn push(&mut self, ch: char, box_coords: [f32; 4]) {
+    fn push(&mut self, ch: char, box_coords: [f32; 4], raw_box: [f64; 4]) {
         match &mut self.bbox {
             None => {
                 self.chars.clear();
@@ -1285,6 +1306,7 @@ impl WordAccumulator {
                 b[3] = b[3].max(box_coords[3]);
             }
         }
+        self.prev_raw_box = Some(raw_box);
     }
 }
 
@@ -1351,12 +1373,27 @@ pub fn extract_native_pdf_tokens(page: &PdfPage<'_>, img_w: u32, img_h: u32) -> 
     let bx = (f64::from(ix2) - x0) / span64;
     let by = (f64::from(iy2) - y0) / span64;
 
+    assemble_native_pdf_tokens(&decoded, img_w, img_h, x0, y0, ax, ay, bx, by)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_native_pdf_tokens(
+    decoded: &[DecodedPdfChar],
+    img_w: u32,
+    img_h: u32,
+    x0: f64,
+    y0: f64,
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+) -> Vec<OcrToken> {
     let f_img_w = img_w as f32;
     let f_img_h = img_h as f32;
     let mut words = Vec::new();
     let mut acc = WordAccumulator::default();
 
-    for DecodedPdfChar { ch, bounds } in decoded {
+    for &DecodedPdfChar { ch, bounds } in decoded {
         if ch == '\0' || ch.is_whitespace() {
             acc.flush(f_img_w, f_img_h, &mut words);
             continue;
@@ -1365,6 +1402,7 @@ pub fn extract_native_pdf_tokens(page: &PdfPage<'_>, img_w: u32, img_h: u32) -> 
             continue;
         };
 
+        let raw_box = [left, bottom, right, top];
         let dx1 = (x0 + ax * left + bx * top).round() as f32;
         let dy1 = (y0 + ay * left + by * top).round() as f32;
         let dx2 = (x0 + ax * right + bx * bottom).round() as f32;
@@ -1374,6 +1412,13 @@ pub fn extract_native_pdf_tokens(page: &PdfPage<'_>, img_w: u32, img_h: u32) -> 
         let ch_h = (y2 - y1).max(2.0);
 
         if let Some(cur_box) = acc.bbox {
+            if acc.prev_raw_box == Some(raw_box) {
+                // Multi-character PDF ligature expansion (e.g. fi, fl, ffi, Arabic لا):
+                // PDFium emits the identical glyph box for each expanded code point; append
+                // directly without horizontal-gap flushing or altering `dir`.
+                acc.chars.push(ch);
+                continue;
+            }
             let prev_h = (cur_box[3] - cur_box[1]).max(2.0);
             let max_h = prev_h.max(ch_h);
             let same_line =
@@ -1427,7 +1472,7 @@ pub fn extract_native_pdf_tokens(page: &PdfPage<'_>, img_w: u32, img_h: u32) -> 
             }
         }
 
-        acc.push(ch, [x1, y1, x2, y2]);
+        acc.push(ch, [x1, y1, x2, y2], raw_box);
     }
 
     acc.flush(f_img_w, f_img_h, &mut words);
@@ -2096,10 +2141,9 @@ struct CompositeStream {
 
 impl CompositeStream {
     fn strip_budget(&self) -> Option<usize> {
-        self.config.max_pages.map(|cap| {
-            cap.saturating_sub(self.emitted_strips + self.remaining_logical_pages)
-                .max(1)
-        })
+        self.config
+            .max_pages
+            .map(|cap| cap.saturating_sub(self.emitted_strips + self.remaining_logical_pages))
     }
 
     fn emit_strips(
@@ -2163,7 +2207,20 @@ impl CompositeStream {
                         self.accumulated_pixels = pdf.accumulated_pixels;
                         self.remaining_logical_pages =
                             self.remaining_logical_pages.saturating_sub(1);
-                        self.emitted_strips += local_pending.len();
+                        let added_units = local_pending
+                            .iter()
+                            .filter(|pg| {
+                                pg.source_mode == PageSourceMode::Image || pg.image_index == 0
+                            })
+                            .count();
+                        self.emitted_strips += added_units;
+                        if let Some(cap) = self.config.max_pages
+                            && self.emitted_strips > cap
+                        {
+                            return Err(PdfToCsvError::InvalidConfig(format!(
+                                "Input sequence exceeds page/strip limit ({cap} max_pages)."
+                            )));
+                        }
                         for mut pg in local_pending {
                             pg.page_number += global_offset - 1;
                             pending.push_back(pg);
@@ -2973,5 +3030,155 @@ mod tests {
         assert!(!is_unmapped_cmap_cp(b'A' as u32));
         // 7. < 3 non-whitespace chars always rejected.
         assert!(!is_usable_cmap_counts(2, 0, 0));
+    }
+
+    #[test]
+    fn native_pdf_ligatures_preserve_whole_words_ltr_and_rtl() {
+        let mk_decoded = |text: &str, boxes: &[(usize, [f64; 4])]| -> Vec<DecodedPdfChar> {
+            let map: std::collections::HashMap<usize, [f64; 4]> = boxes.iter().copied().collect();
+            text.chars()
+                .enumerate()
+                .map(|(idx, ch)| DecodedPdfChar {
+                    ch,
+                    bounds: map.get(&idx).copied(),
+                })
+                .collect()
+        };
+
+        // 1. LTR mid-word `ffi` ("office") and start-of-word `fi` ("file") with wide ligature boxes.
+        let ltr = mk_decoded(
+            "office file",
+            &[
+                (0, [200.0, 100.0, 216.0, 116.0]),
+                (1, [216.0, 100.0, 242.0, 116.0]),
+                (2, [216.0, 100.0, 242.0, 116.0]),
+                (3, [216.0, 100.0, 242.0, 116.0]),
+                (4, [242.0, 100.0, 256.0, 116.0]),
+                (5, [256.0, 100.0, 272.0, 116.0]),
+                (7, [300.0, 100.0, 323.0, 116.0]),
+                (8, [300.0, 100.0, 323.0, 116.0]),
+                (9, [323.0, 100.0, 333.0, 116.0]),
+                (10, [333.0, 100.0, 345.0, 116.0]),
+            ],
+        );
+        let ltr_toks = assemble_native_pdf_tokens(&ltr, 600, 600, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0);
+        let ltr_got: Vec<(&str, f32, f32)> = ltr_toks
+            .iter()
+            .map(|t| (t.text.as_str(), t.x1, t.x2))
+            .collect();
+        assert_eq!(
+            ltr_got,
+            vec![("office", 200.0, 272.0), ("file", 300.0, 345.0)]
+        );
+
+        // 2. RTL mid-word ("سلام") and start-of-word ("لازم") Arabic `لا` ligature.
+        let rtl = mk_decoded(
+            "سلام لازم",
+            &[
+                (0, [318.0, 100.0, 339.0, 116.0]),
+                (1, [292.0, 100.0, 318.0, 116.0]),
+                (2, [292.0, 100.0, 318.0, 116.0]),
+                (3, [272.0, 100.0, 292.0, 116.0]),
+                (5, [210.0, 100.0, 236.0, 116.0]),
+                (6, [210.0, 100.0, 236.0, 116.0]),
+                (7, [192.0, 100.0, 210.0, 116.0]),
+                (8, [172.0, 100.0, 192.0, 116.0]),
+            ],
+        );
+        let rtl_toks = assemble_native_pdf_tokens(&rtl, 600, 600, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0);
+        let rtl_got: Vec<(&str, f32, f32)> = rtl_toks
+            .iter()
+            .map(|t| (t.text.as_str(), t.x1, t.x2))
+            .collect();
+        assert_eq!(rtl_got, vec![("سلام", 272.0, 339.0), ("لازم", 172.0, 236.0)]);
+    }
+
+    #[test]
+    fn raster_image_with_pdf_marker_in_metadata_not_misclassified() {
+        let mut png_bytes = Vec::new();
+        {
+            let img = RgbImage::from_pixel(120, 80, image::Rgb([245, 245, 245]));
+            let mut cur = Cursor::new(&mut png_bytes);
+            DynamicImage::ImageRgb8(img)
+                .write_to(&mut cur, image::ImageFormat::Png)
+                .unwrap();
+        }
+        // Inject a valid PNG tEXt chunk containing `%PDF-1.7` right after IHDR (inside first 1 KiB).
+        let text_data = b"Comment\0Exported from %PDF-1.7 report";
+        let mut crc_input = Vec::with_capacity(4 + text_data.len());
+        crc_input.extend_from_slice(b"tEXt");
+        crc_input.extend_from_slice(text_data);
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in &crc_input {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        crc ^= 0xFFFF_FFFF;
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&(text_data.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(&crc_input);
+        chunk.extend_from_slice(&crc.to_be_bytes());
+        // PNG signature (8) + IHDR chunk (4 len + 4 type + 13 data + 4 crc = 25) = offset 33.
+        let mut png_with_pdf_comment = Vec::with_capacity(png_bytes.len() + chunk.len());
+        png_with_pdf_comment.extend_from_slice(&png_bytes[..33]);
+        png_with_pdf_comment.extend_from_slice(&chunk);
+        png_with_pdf_comment.extend_from_slice(&png_bytes[33..]);
+
+        assert!(
+            png_with_pdf_comment[..png_with_pdf_comment.len().min(1024)]
+                .windows(5)
+                .any(|w| w == b"%PDF-")
+        );
+        assert!(!is_pdf_bytes(&png_with_pdf_comment));
+        assert!(is_pdf_bytes(b" \r\n%PDF-1.4\n..."));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let png_path = tmp.path().join("from_pdf.png");
+        fs::write(&png_path, &png_with_pdf_comment).unwrap();
+        assert!(!path_looks_like_pdf(&png_path).unwrap());
+
+        let cfg = ExtractionConfig::default();
+        for src in [
+            InputSource::Path(png_path.clone()),
+            InputSource::Bytes {
+                data: &png_with_pdf_comment,
+                filename_hint: None,
+            },
+            InputSource::Paths(vec![png_path]),
+        ] {
+            let (loaded, total) = load_input_pages(src, &cfg).unwrap();
+            assert_eq!(total, 1);
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].source_mode, PageSourceMode::Image);
+            assert_eq!((loaded[0].width, loaded[0].height), (120, 80));
+        }
+    }
+
+    #[test]
+    fn split_tall_rgb_image_tight_cap_fits_in_two_strips_and_zero_cap_rejected() {
+        let mut tight = RgbImage::from_pixel(1000, 3900, image::Rgb([255, 255, 255]));
+        for y_row in (1850..2050).step_by(6) {
+            for gx in (50..950).step_by(12) {
+                for dy in 0..4 {
+                    for dx in 0..6 {
+                        tight.put_pixel(gx + dx, y_row + dy, image::Rgb([20, 20, 20]));
+                    }
+                }
+            }
+        }
+        let strips = split_tall_rgb_image(tight.clone(), 2000, Some(2))
+            .expect("1000x3900 image should fit in max_strips=2 under max_dim=2000");
+        assert_eq!(strips.len(), 2);
+        assert!(strips.iter().all(|s| s.height() <= 2000));
+        assert_eq!(strips.iter().map(RgbImage::height).sum::<u32>(), 3900);
+
+        let zero_err = split_tall_rgb_image(tight, 2000, Some(0)).unwrap_err();
+        assert!(matches!(zero_err, PdfToCsvError::InvalidConfig(_)));
     }
 }

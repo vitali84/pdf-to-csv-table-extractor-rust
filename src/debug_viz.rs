@@ -13,7 +13,7 @@ use rayon::prelude::*;
 
 use crate::cv_ops::{ResizeFilter, resize_rgb};
 use crate::error::{PdfToCsvError, Result};
-use crate::exporter::safe_export_stem;
+use crate::exporter::{ensure_within_directory, safe_export_stem};
 use crate::models::{
     DebugImageFormat, ExtractedTable, ExtractionResult, MatchReason, TableGroup, write_bytes_atomic,
 };
@@ -598,9 +598,13 @@ pub(crate) fn write_debug_overlay_page(
         DebugImageFormat::Png => "png",
         DebugImageFormat::Jpeg => "jpg",
     };
-    let out_path = debug_dir.join(format!(
-        "{stem}_page_{page_number:03}_img_{image_index}.{ext}"
-    ));
+    let safe_stem = safe_export_stem(Some(stem), Path::new("output"));
+    let out_path = ensure_within_directory(
+        &debug_dir.join(format!(
+            "{safe_stem}_page_{page_number:03}_img_{image_index}.{ext}"
+        )),
+        debug_dir,
+    )?;
     let refs: Vec<&ExtractedTable> = page_tables.iter().collect();
     let lookup = GroupLookup::from_groups_and_map(groups, None);
     let rendered = render_overlay_core(
@@ -688,9 +692,12 @@ pub fn save_debug_overlays(
                 .map(Vec::as_slice)
                 .unwrap_or(&[])
         };
-        let out_path = debug_dir.join(format!(
-            "{stem}_page_{page_number:03}_img_{image_index}.{ext}"
-        ));
+        let out_path = ensure_within_directory(
+            &debug_dir.join(format!(
+                "{stem}_page_{page_number:03}_img_{image_index}.{ext}"
+            )),
+            debug_dir,
+        )?;
         jobs.push(RenderJob {
             page_number: *page_number,
             has_multiple_images,
@@ -716,5 +723,43 @@ pub fn save_debug_overlays(
         jobs.into_par_iter().map(render_one).collect()
     } else {
         jobs.into_iter().map(render_one).collect()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    use image::{Rgb, RgbImage};
+
+    use super::write_debug_overlay_page;
+    use crate::error::PdfToCsvError;
+    use crate::models::DebugImageFormat;
+
+    #[test]
+    fn write_debug_overlay_page_refuses_symlink_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, "DO_NOT_OVERWRITE").unwrap();
+        let dbg_dir = dir.path().join("debug");
+        fs::create_dir_all(&dbg_dir).unwrap();
+        symlink(&victim, dbg_dir.join("doc_page_001_img_0.png")).unwrap();
+
+        let img = RgbImage::from_pixel(64, 64, Rgb([255, 255, 255]));
+        let err = write_debug_overlay_page(
+            &img,
+            1,
+            0,
+            &[],
+            &[],
+            &dbg_dir,
+            "doc",
+            DebugImageFormat::Png,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, PdfToCsvError::Security(_)), "err={err}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "DO_NOT_OVERWRITE");
     }
 }
