@@ -1416,7 +1416,7 @@ fn offline_mode_migrated_latin_packs_work_with_only_ppocrv6_cached_and_live_e2e(
         #[cfg(not(unix))]
         {
             for st in get_runtime_status(None) {
-                if let Some(rel) = st.path.strip_prefix(&real_lang_dir).ok() {
+                if let Ok(rel) = st.path.strip_prefix(&real_lang_dir) {
                     let dst = live_ro.join(rel);
                     if let Some(parent) = dst.parent() {
                         fs::create_dir_all(parent).unwrap();
