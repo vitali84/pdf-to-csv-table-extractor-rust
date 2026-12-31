@@ -2389,6 +2389,19 @@ impl AutoLangState {
                 let cand_score = outcome.score;
                 let cand_chars = outcome.native_chars;
                 let margin = cand_score - cand_baseline;
+                let total_alpha = outcome
+                    .sample_text
+                    .chars()
+                    .filter(|c| c.is_alphabetic())
+                    .count();
+                let total_alnum = outcome
+                    .sample_text
+                    .chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .count();
+                let core_ratio_credible = total_alpha > 0
+                    && (cand_chars as f32 / total_alpha as f32) >= 0.70
+                    && (total_alnum == 0 || (cand_chars as f32 / total_alnum as f32) >= 0.45);
                 // Guard against sparse hallucinations on severely degraded / upside-down foreign-script
                 // pages where a candidate emits empty/low-conf noise on most low-v6 crops but lucky
                 // strokes on 2-3 crops push `median(native_scores)` past `AUTO_WINNER_MIN_CONF`.
@@ -2440,12 +2453,15 @@ impl AutoLangState {
                 {
                     return Ok(true);
                 }
-                // Disjoint core scripts (cyrillic/ar/ko/hi/th/el/he) with strong native char count
+                // Disjoint core scripts (cyrillic/ar/ko/hi/th/el/he) with strong native char count,
+                // strong native script share (preventing e.g. Thai from hallucinating sparse glyphs
+                // mixed with ASCII digits/Latin on Hebrew scans and short-circuiting before `he`),
                 // and wide margin over v6 can short-circuit immediately without probing remaining
                 // scripts; NEVER apply `< 0.90` short-circuit to extra scripts (even when promoted
                 // into `core_cands[0]` via hint — preserves Telugu vs Kannada disambiguation).
                 if qualifies
                     && is_core_script
+                    && core_ratio_credible
                     && cand_score >= AUTO_CORE_SHORT_CIRCUIT_CONF
                     && cand_chars >= AUTO_CORE_SHORT_CIRCUIT_CHARS
                     && margin >= AUTO_CORE_SHORT_CIRCUIT_MARGIN
@@ -4725,5 +4741,186 @@ mod tests {
             );
             assert!(checked_180);
         }
+    }
+
+    #[test]
+    fn auto_lang_core_shortcircuit_requires_credible_native_script_share() {
+        let en_cfg = resolve_ocr_language_by_name(Some("en"), None).unwrap();
+        let th_cfg = resolve_ocr_language_by_name(Some("th"), None).unwrap();
+        let he_cfg = resolve_ocr_language_by_name(Some("he"), None).unwrap();
+        let upright_crops: Vec<RgbImage> = (0..4)
+            .map(|_| RgbImage::from_pixel(120, 32, image::Rgb([255, 255, 255])))
+            .collect();
+
+        struct RatioGuardOps {
+            th_cfg: ResolvedOcrLanguage,
+            he_cfg: ResolvedOcrLanguage,
+            th_sample: &'static str,
+            th_native_chars: usize,
+            probed: Mutex<Vec<String>>,
+        }
+        impl AutoProbeOps for RatioGuardOps {
+            type Winner = String;
+            fn recognize_v6(
+                &self,
+                crops: &[RgbImage],
+                _cancel_check: Option<CancelCheck<'_>>,
+            ) -> Result<Vec<OcrRecLine>> {
+                Ok(vec![
+                    OcrRecLine {
+                        text: "??".to_owned(),
+                        confidence: 0.22,
+                    };
+                    crops.len()
+                ])
+            }
+            fn probe_candidate(
+                &self,
+                crops: &[RgbImage],
+                cand_code: &str,
+                _cancel_check: Option<CancelCheck<'_>>,
+            ) -> Result<Option<ProbeCandidateOutcome<String>>> {
+                self.probed.lock().unwrap().push(cand_code.to_owned());
+                if cand_code == "th" {
+                    return Ok(Some(ProbeCandidateOutcome {
+                        score: 0.83,
+                        native_chars: self.th_native_chars,
+                        cfg: self.th_cfg.clone(),
+                        sample_text: self.th_sample.to_owned(),
+                        lines: vec![
+                            OcrRecLine {
+                                text: self.th_sample.to_owned(),
+                                confidence: 0.83,
+                            };
+                            crops.len()
+                        ],
+                        native_indices: (0..crops.len()).collect(),
+                        rec: "th".to_owned(),
+                    }));
+                }
+                if cand_code == "he" {
+                    return Ok(Some(ProbeCandidateOutcome {
+                        score: 0.97,
+                        native_chars: 28,
+                        cfg: self.he_cfg.clone(),
+                        sample_text: "חשבונית מס קבלה פריט כמות מחיר סהכ".to_owned(),
+                        lines: vec![
+                            OcrRecLine {
+                                text: "חשבונית".to_owned(),
+                                confidence: 0.97,
+                            };
+                            crops.len()
+                        ],
+                        native_indices: (0..crops.len()).collect(),
+                        rec: "he".to_owned(),
+                    }));
+                }
+                Ok(None)
+            }
+            fn recognize_winner(
+                &self,
+                winner: &String,
+                crops: &[RgbImage],
+                _cancel_check: Option<CancelCheck<'_>>,
+            ) -> Result<Vec<OcrRecLine>> {
+                Ok(vec![
+                    OcrRecLine {
+                        text: winner.clone(),
+                        confidence: 0.95,
+                    };
+                    crops.len()
+                ])
+            }
+        }
+
+        // Case A: sparse Thai glyphs mixed with ASCII Latin (18 / 43 alpha = 0.42 < 0.70)
+        // must NOT short-circuit < 0.90 before `he` is probed.
+        let st_alpha = AutoLangState::new();
+        let ops_alpha = RatioGuardOps {
+            th_cfg: th_cfg.clone(),
+            he_cfg: he_cfg.clone(),
+            th_sample: "Invoice Item Total Amount Tax กขคงจฉชซฌญฎฏฐฑฒณดต",
+            th_native_chars: 18,
+            probed: Mutex::new(Vec::new()),
+        };
+        let (code_alpha, _) = st_alpha
+            .resolve_crops_decision_with_ops(
+                &upright_crops,
+                &[],
+                &en_cfg,
+                None,
+                None,
+                vec!["th".to_owned(), "he".to_owned()],
+                vec![],
+                None,
+                None,
+                None,
+                &ops_alpha,
+            )
+            .unwrap();
+        assert_eq!(code_alpha, "he");
+        assert_eq!(
+            *ops_alpha.probed.lock().unwrap(),
+            vec!["th".to_owned(), "he".to_owned()]
+        );
+
+        // Case B: sparse Thai glyphs overwhelmed by ASCII digits (16 / 46 alnum = 0.35 < 0.45)
+        // must NOT short-circuit < 0.90 before `he` is probed.
+        let st_alnum = AutoLangState::new();
+        let ops_alnum = RatioGuardOps {
+            th_cfg: th_cfg.clone(),
+            he_cfg: he_cfg.clone(),
+            th_sample: "123456789012345678901234567890 กขคงจฉชซฌญฎฏฐฑฒณ",
+            th_native_chars: 16,
+            probed: Mutex::new(Vec::new()),
+        };
+        let (code_alnum, _) = st_alnum
+            .resolve_crops_decision_with_ops(
+                &upright_crops,
+                &[],
+                &en_cfg,
+                None,
+                None,
+                vec!["th".to_owned(), "he".to_owned()],
+                vec![],
+                None,
+                None,
+                None,
+                &ops_alnum,
+            )
+            .unwrap();
+        assert_eq!(code_alnum, "he");
+        assert_eq!(
+            *ops_alnum.probed.lock().unwrap(),
+            vec!["th".to_owned(), "he".to_owned()]
+        );
+
+        // Case C (control): genuine Thai text (20/20 alpha = 1.0, 20/24 alnum = 0.83)
+        // still short-circuits cleanly without probing `he`.
+        let st_ctrl = AutoLangState::new();
+        let ops_ctrl = RatioGuardOps {
+            th_cfg,
+            he_cfg,
+            th_sample: "กขคงจฉชซฌญฎฏฐฑฒณดตถท 1234",
+            th_native_chars: 20,
+            probed: Mutex::new(Vec::new()),
+        };
+        let (code_ctrl, _) = st_ctrl
+            .resolve_crops_decision_with_ops(
+                &upright_crops,
+                &[],
+                &en_cfg,
+                None,
+                None,
+                vec!["th".to_owned(), "he".to_owned()],
+                vec![],
+                None,
+                None,
+                None,
+                &ops_ctrl,
+            )
+            .unwrap();
+        assert_eq!(code_ctrl, "th");
+        assert_eq!(*ops_ctrl.probed.lock().unwrap(), vec!["th".to_owned()]);
     }
 }

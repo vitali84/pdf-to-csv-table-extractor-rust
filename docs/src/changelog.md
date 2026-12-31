@@ -2,6 +2,12 @@
 
 All notable changes to `pdf-to-csv-table-extractor` (`pdf_table_extractor` library and `pdf2csv-tables` CLI) are documented in this file.
 
+## [0.2.2] - 2026-12-31
+
+### Fixed
+- **Core auto-language short-circuit native-script share guard (`ocr`):** Require `< 0.90` core-script short-circuits in `AutoLangState` to achieve both a dominant native alphabetic share (`>= 70%`) and alphanumeric share (`>= 45%`), preventing sparse mixed-ASCII hallucinations on non-matching scripts (for example Thai probing on Hebrew scans) from locking before remaining core scripts are evaluated.
+- **Rust `1.101` Clippy compatibility (`tests`):** Replaced a `match` on `Result::ok()` with `if let Ok(...)` in `tests/languages_tests.rs` so strict Clippy builds pass on newer Rust toolchains.
+
 ## [0.2.1] - 2026-12-30
 
 ### Added
