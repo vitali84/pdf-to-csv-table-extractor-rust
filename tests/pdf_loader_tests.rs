@@ -1581,3 +1581,86 @@ fn corrupt_truncated_images_max_pages_16bit_png_and_embedded_xobject_pixel_cap()
         );
     }
 }
+
+#[test]
+fn native_pdf_complex_script_actualtext_ghost_and_continuation_cluster() {
+    if !pdfium_ready() {
+        return;
+    }
+
+    let font_objs = [
+        b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R >> endobj\n"
+            .to_vec(),
+    ];
+
+    let thai_cmap = concat!(
+        "/CIDInit /ProcSet findresource begin\n",
+        "12 dict begin\n",
+        "begincmap\n",
+        "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n",
+        "/CMapName /Adobe-Identity-UCS def\n",
+        "/CMapType 2 def\n",
+        "1 begincodespacerange\n<00> <FF>\nendcodespacerange\n",
+        "5 beginbfchar\n",
+        "<43> <0E32>\n", // C -> า
+        "<44> <0E19>\n", // D -> น
+        "<45> <0E02>\n", // E -> ข
+        "<47> <0E2D>\n", // G -> อ
+        "<48> <0E21>\n", // H -> ม
+        "endbfchar\n",
+        "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
+    );
+
+    // 1. Stacked Thai /ActualText ghost mark: tall base glyph 'H' and short mark glyph '-'
+    //    above it both carry /ActualText "กี่" (<FEFF0E010E350E48>). Ghost suppression must
+    //    drop the duplicate mark object so "กี่" is emitted once, not duplicated.
+    // 2. Invisible text (3 Tr) carrying a taller box with the same /ActualText must be ignored
+    //    by hint collection so it never steals anchor status from visible text.
+    // 3. Multi-glyph complex-script cluster: /ActualText "กำ" (<FEFF0E010E33>) on 'H' followed
+    //    by an empty-/ActualText continuation glyph 'H' and immediately by "าน" ('CD').
+    //    Cluster extent + generated-space suppression must keep "กำาน" joined as one token.
+    let thai_content = concat!(
+        "/Span << /ActualText <FEFF0E010E350E48> >> BDC BT /F1 14 Tf 72 700 Td (H) Tj ET EMC\n",
+        "/Span << /ActualText <FEFF0E010E350E48> >> BDC BT /F1 14 Tf 73 707 Td (-) Tj ET EMC\n",
+        "/Span << /ActualText <FEFF0E010E33> >> BDC BT /F1 14 Tf 72 670 Td (H) Tj ET BT /F1 14 Tf 82 670 Td (H) Tj ET EMC\n",
+        "BT /F1 14 Tf 92 670 Td (CD) Tj ET\n",
+        "/Span << /ActualText <FEFF0E010E350E48> >> BDC BT /F1 28 Tf 3 Tr 200 700 Td (H) Tj ET EMC\n",
+        "/Span << /ActualText <FEFF0E010E350E48> >> BDC BT /F1 14 Tf 202 700 Td (H) Tj ET EMC\n",
+        "BT /F1 14 Tf 72 640 Td (EGHCDGEGHCD) Tj ET"
+    );
+    let thai_pdf = build_font_tounicode_pdf(&font_objs, 5, 6, thai_cmap, thai_content);
+
+    let toks = {
+        let guard = bind_pdfium(None).unwrap();
+        let doc = guard
+            .pdfium()
+            .load_pdf_from_byte_slice(&thai_pdf, None)
+            .unwrap();
+        let page = doc.pages().get(0).unwrap();
+        extract_native_pdf_tokens(&page, 1224, 1584)
+    };
+    let texts: Vec<&str> = toks.iter().map(|t| t.text.as_str()).collect();
+    // Visible stacked pair at x=72 yields one "กี่" (ghost suppressed), while at x=200 the
+    // taller invisible (3 Tr) text object is ignored by hint collection and must NOT suppress
+    // the overlapping visible 14pt "กี่" object (both emit and join as "กี่กี่").
+    let left_kii_count = toks
+        .iter()
+        .filter(|t| t.text == "กี่" && t.x1 < 300.0)
+        .count();
+    assert_eq!(
+        left_kii_count, 1,
+        "expected stacked /ActualText Thai mark ghost to be suppressed to one visible 'กี่', got {toks:?}"
+    );
+    assert!(
+        !toks.iter().any(|t| t.x1 < 300.0 && t.text.contains("กี่กี่")),
+        "visible stacked Thai /ActualText mark must not duplicate 'กี่', got {toks:?}"
+    );
+    assert!(
+        toks.iter().any(|t| t.x1 >= 300.0 && t.text == "กี่กี่"),
+        "invisible 3 Tr text object must not steal anchor status or suppress visible 'กี่', got {toks:?}"
+    );
+    assert!(
+        texts.contains(&"กำาน"),
+        "expected continuation glyph cluster + suppressed generated space to join 'กำาน', got {texts:?}"
+    );
+}

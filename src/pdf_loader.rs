@@ -1,6 +1,6 @@
 //! Streaming PDF and multi-format raster image loader backed by dynamically loaded PDFium.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
@@ -10,8 +10,9 @@ use image::metadata::Orientation;
 use image::{DynamicImage, GrayImage, ImageDecoder, ImageError, ImageReader, Limits, RgbImage};
 pub use pdfium_render;
 use pdfium_render::prelude::{
-    PdfBitmap, PdfBitmapFormat, PdfColor, PdfDocument, PdfPage, PdfPageImageObject, PdfPageIndex,
-    PdfPageObjectCommon, PdfPageObjectType, PdfPageObjectsCommon, PdfPoints, PdfRenderConfig,
+    PdfBitmap, PdfBitmapFormat, PdfColor, PdfDocument, PdfMatrix, PdfPage, PdfPageImageObject,
+    PdfPageIndex, PdfPageObject, PdfPageObjectCommon, PdfPageObjectType, PdfPageObjectsCommon,
+    PdfPageText, PdfPageTextObject, PdfPageTextRenderMode, PdfPoints, PdfRenderConfig,
     PdfSecurityHandlerRevision, Pdfium, PdfiumError, PdfiumInternalError, Pixels,
 };
 use tiff::ColorType as TiffColorType;
@@ -61,6 +62,24 @@ fn is_unicode_combining_mark(ch: char) -> bool {
             | GeneralCategory::SpacingMark
             | GeneralCategory::EnclosingMark
     )
+}
+
+fn is_arabic_script_char(ch: char) -> bool {
+    matches!(
+        u32::from(ch),
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF
+    )
+}
+
+fn is_complex_script_char(ch: char) -> bool {
+    let v = u32::from(ch);
+    v >= 0x0300
+        && (is_unicode_combining_mark(ch)
+            || (ch.is_alphabetic()
+                && matches!(
+                    v,
+                    0x0590..=0x17FF | 0x1900..=0x1AFF | 0xA800..=0xAB2F | 0xFB50..=0xFEFF
+                )))
 }
 
 /// Supported document/image input source accepted by [`open_input_pages`] and [`load_input_pages`].
@@ -1162,13 +1181,10 @@ struct CmapScanCounts {
     unmapped: usize,
 }
 
-fn scan_textpage_unicodes<F>(page: &PdfPage<'_>, mut f: F) -> Option<CmapScanCounts>
+fn scan_textpage_unicodes<F>(text_page: &PdfPageText<'_>, mut f: F) -> Option<CmapScanCounts>
 where
-    F: FnMut(&pdfium_render::prelude::PdfPageTextChar<'_>, char),
+    F: FnMut(usize, char),
 {
-    let Ok(text_page) = page.text() else {
-        return None;
-    };
     let n_chars = text_page.len();
     if n_chars < MIN_NATIVE_NON_WS_CHARS as i32 {
         return None;
@@ -1185,7 +1201,7 @@ where
         };
         let cp = c.unicode_value();
         if is_unmapped_cmap_cp(cp) {
-            f(&c, '\0');
+            f(raw_idx, '\0');
             counts.unmapped += 1;
             raw_idx += 1;
             continue;
@@ -1198,7 +1214,7 @@ where
             if (0xDC00..=0xDFFF).contains(&cp2) {
                 let combined = 0x10000 + ((cp - 0xD800) << 10) + (cp2 - 0xDC00);
                 if let Some(ch) = char::from_u32(combined) {
-                    f(&c, ch);
+                    f(raw_idx, ch);
                     if !ch.is_whitespace() {
                         counts.non_ws += 1;
                     }
@@ -1212,7 +1228,7 @@ where
             continue;
         }
         if let Some(ch) = char::from_u32(cp) {
-            f(&c, ch);
+            f(raw_idx, ch);
             if !ch.is_whitespace() {
                 counts.non_ws += 1;
                 if is_garbled_cmap_cp(cp) {
@@ -1226,7 +1242,10 @@ where
 }
 
 fn page_has_usable_native_text(page: &PdfPage<'_>) -> bool {
-    let Some(counts) = scan_textpage_unicodes(page, |_, _| {}) else {
+    let Ok(text_page) = page.text() else {
+        return false;
+    };
+    let Some(counts) = scan_textpage_unicodes(&text_page, |_, _| {}) else {
         return false;
     };
     is_usable_cmap_counts(counts.non_ws, counts.garbled, counts.unmapped)
@@ -1256,6 +1275,520 @@ pub fn is_pdf_page_pure_digital(page: &PdfPage<'_>) -> bool {
     page_has_usable_native_text(page) && !page_has_large_raster_image(page)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct TextObjSig {
+    matrix_bits: [u32; 6],
+    bounds_bits: Option<[u32; 4]>,
+    font_size_bits: u32,
+    render_mode: i32,
+}
+
+fn norm_f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+fn text_obj_sig(tobj: &PdfPageTextObject<'_>) -> TextObjSig {
+    let matrix_bits = match tobj.matrix() {
+        Ok(m) => [
+            norm_f32_bits(m.a()),
+            norm_f32_bits(m.b()),
+            norm_f32_bits(m.c()),
+            norm_f32_bits(m.d()),
+            norm_f32_bits(m.e()),
+            norm_f32_bits(m.f()),
+        ],
+        Err(_) => [0; 6],
+    };
+    let bounds_bits = tobj.bounds().ok().map(|q| {
+        let r = q.to_rect();
+        [
+            norm_f32_bits(r.left().value),
+            norm_f32_bits(r.bottom().value),
+            norm_f32_bits(r.right().value),
+            norm_f32_bits(r.top().value),
+        ]
+    });
+    TextObjSig {
+        matrix_bits,
+        bounds_bits,
+        font_size_bits: norm_f32_bits(tobj.unscaled_font_size().value),
+        render_mode: tobj.render_mode() as i32,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Matrix2D {
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    e: f64,
+    f: f64,
+}
+
+impl Default for Matrix2D {
+    fn default() -> Self {
+        Self {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            e: 0.0,
+            f: 0.0,
+        }
+    }
+}
+
+impl Matrix2D {
+    fn from_pdf_matrix(m: PdfMatrix) -> Self {
+        Self {
+            a: f64::from(m.a()),
+            b: f64::from(m.b()),
+            c: f64::from(m.c()),
+            d: f64::from(m.d()),
+            e: f64::from(m.e()),
+            f: f64::from(m.f()),
+        }
+    }
+
+    fn compose(self, child: Self) -> Self {
+        Self {
+            a: self.a * child.a + self.c * child.b,
+            b: self.b * child.a + self.d * child.b,
+            c: self.a * child.c + self.c * child.d,
+            d: self.b * child.c + self.d * child.d,
+            e: self.a * child.e + self.c * child.f + self.e,
+            f: self.b * child.e + self.d * child.f + self.f,
+        }
+    }
+
+    fn map_point(self, x: f64, y: f64) -> (f64, f64) {
+        (
+            self.a * x + self.c * y + self.e,
+            self.b * x + self.d * y + self.f,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PageAffine {
+    x0: f64,
+    y0: f64,
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+}
+
+impl PageAffine {
+    fn map_point(self, px: f64, py: f64) -> (f32, f32) {
+        (
+            (self.x0 + self.ax * px + self.bx * py) as f32,
+            (self.y0 + self.ay * px + self.by * py) as f32,
+        )
+    }
+
+    fn map_quad_bounds(self, pts: &[(f64, f64); 4]) -> (f32, f32, f32, f32) {
+        let mut x1 = f32::INFINITY;
+        let mut y1 = f32::INFINITY;
+        let mut x2 = f32::NEG_INFINITY;
+        let mut y2 = f32::NEG_INFINITY;
+        for &(px, py) in pts {
+            let (dx, dy) = self.map_point(px, py);
+            x1 = x1.min(dx);
+            y1 = y1.min(dy);
+            x2 = x2.max(dx);
+            y2 = y2.max(dy);
+        }
+        (x1, y1, x2, y2)
+    }
+
+    fn map_rect(self, left: f64, bottom: f64, right: f64, top: f64) -> (f32, f32, f32, f32) {
+        self.map_quad_bounds(&[(left, bottom), (right, bottom), (right, top), (left, top)])
+    }
+
+    fn is_text_matrix_rotated(self, m: Matrix2D) -> bool {
+        let sx = self.ax.hypot(self.bx);
+        let sy = self.ay.hypot(self.by);
+        let (ma, mb, mc, md) = if sx > 1e-6 && sy > 1e-6 {
+            let n_ax = self.ax / sx;
+            let n_bx = self.bx / sx;
+            let n_ay = self.ay / sy;
+            let n_by = self.by / sy;
+            (
+                (n_ax * m.a + n_bx * m.b).abs(),
+                (n_ay * m.a + n_by * m.b).abs(),
+                (n_ax * m.c + n_bx * m.d).abs(),
+                (n_ay * m.c + n_by * m.d).abs(),
+            )
+        } else {
+            (m.a.abs(), m.b.abs(), m.c.abs(), m.d.abs())
+        };
+        (mb > ma * 1.1 && mb > 1e-4) || (mc > md * 1.1 && mc > 1e-4)
+    }
+}
+
+struct PaintTextMeta {
+    sig: TextObjSig,
+    dev_box: Option<[f32; 4]>,
+    is_zero_area: bool,
+    is_rotated: bool,
+    eff_fs_px: f32,
+    text: String,
+}
+
+#[derive(Default)]
+struct ComplexScriptTextHints {
+    ghost_mark_sigs: HashSet<TextObjSig>,
+    cluster_extents: HashMap<TextObjSig, (f32, f32)>,
+    suppress_gen_space_sigs: HashSet<TextObjSig>,
+}
+
+impl ComplexScriptTextHints {
+    fn is_empty(&self) -> bool {
+        self.ghost_mark_sigs.is_empty()
+            && self.cluster_extents.is_empty()
+            && self.suppress_gen_space_sigs.is_empty()
+    }
+}
+
+const MAX_COMPLEX_SCRIPT_WALK_OBJECTS: usize = 50_000;
+
+fn analyze_complex_script_text_objects(
+    entries: &[PaintTextMeta],
+    all_sig_counts: Option<&HashMap<TextObjSig, usize>>,
+) -> ComplexScriptTextHints {
+    let mut hints = ComplexScriptTextHints::default();
+    if entries.is_empty() {
+        return hints;
+    }
+
+    let owned_sig_counts;
+    let sig_counts: &HashMap<TextObjSig, usize> = match all_sig_counts {
+        Some(map) => map,
+        None => {
+            let mut map: HashMap<TextObjSig, usize> = HashMap::with_capacity(entries.len());
+            for m in entries {
+                *map.entry(m.sig).or_insert(0) += 1;
+            }
+            owned_sig_counts = map;
+            &owned_sig_counts
+        }
+    };
+
+    // 1. Suppress floating combining-mark ghost objects (including stacked vowel + tone marks)
+    //    that duplicate a base glyph's /ActualText string (common in Chromium/Skia Thai PDFs).
+    let mut i = 0usize;
+    while i < entries.len() {
+        let first = &entries[i];
+        let ta = first.text.trim();
+        let Some(first_box) = first.dev_box else {
+            i += 1;
+            continue;
+        };
+        if first.is_zero_area
+            || first.is_rotated
+            || ta.is_empty()
+            || !ta.chars().any(is_unicode_combining_mark)
+        {
+            i += 1;
+            continue;
+        }
+        let mut env_x1 = first_box[0];
+        let mut env_x2 = first_box[2];
+        let mut end = i + 1;
+        while end < entries.len() {
+            let next = &entries[end];
+            if next.is_zero_area || next.is_rotated || next.text.trim() != ta {
+                break;
+            }
+            let Some(nb) = next.dev_box else {
+                break;
+            };
+            let env_w = (env_x2 - env_x1).max(0.0);
+            let nw = (nb[2] - nb[0]).max(0.0);
+            let min_w = env_w.min(nw);
+            let ov_x = env_x2.min(nb[2]) - env_x1.max(nb[0]);
+            if min_w <= 0.0 || ov_x < 0.40 * min_w {
+                break;
+            }
+            env_x1 = env_x1.min(nb[0]);
+            env_x2 = env_x2.max(nb[2]);
+            end += 1;
+        }
+        if end - i >= 2 {
+            let group = &entries[i..end];
+            let anchor_idx = group
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    let ah = a.dev_box.map_or(0.0, |r| (r[3] - r[1]).max(0.0));
+                    let bh = b.dev_box.map_or(0.0, |r| (r[3] - r[1]).max(0.0));
+                    ah.total_cmp(&bh)
+                })
+                .map(|(idx, _)| idx)
+                .unwrap_or(0);
+            let anchor = &group[anchor_idx];
+            let ab = anchor.dev_box.unwrap();
+            let aw = (ab[2] - ab[0]).max(0.0);
+            let ah = (ab[3] - ab[1]).max(0.0);
+            if aw > 0.0 && ah > 0.0 {
+                for (g_idx, cand) in group.iter().enumerate() {
+                    if g_idx == anchor_idx || sig_counts.get(&cand.sig) != Some(&1) {
+                        continue;
+                    }
+                    let cb = cand.dev_box.unwrap();
+                    if anchor.eff_fs_px > 0.0
+                        && cand.eff_fs_px > 0.0
+                        && anchor.eff_fs_px.max(cand.eff_fs_px)
+                            > 1.25 * anchor.eff_fs_px.min(cand.eff_fs_px)
+                    {
+                        continue;
+                    }
+                    let cw = (cb[2] - cb[0]).max(0.0);
+                    let ch = (cb[3] - cb[1]).max(0.0);
+                    let min_w = aw.min(cw);
+                    let ov_x = ab[2].min(cb[2]) - ab[0].max(cb[0]);
+                    let gap_y = (ab[1].max(cb[1]) - ab[3].min(cb[3])).max(0.0);
+                    if min_w > 0.0 && ov_x >= 0.40 * min_w && ch <= 0.55 * ah && gap_y <= 0.85 * ah
+                    {
+                        hints.ghost_mark_sigs.insert(cand.sig);
+                    }
+                }
+            }
+        }
+        i = end;
+    }
+
+    // 2. Reconcile multi-glyph complex-script /ActualText clusters where Chromium/Skia emits
+    //    empty-text continuation glyphs after the leading glyph, causing PDFium to underestimate
+    //    the cluster's right edge and synthesize spurious spaces inside words.
+    for k in 0..entries.len() {
+        let obj = &entries[k];
+        if obj.is_zero_area
+            || obj.is_rotated
+            || hints.ghost_mark_sigs.contains(&obj.sig)
+            || sig_counts.get(&obj.sig) != Some(&1)
+        {
+            continue;
+        }
+        let Some(base_box) = obj.dev_box else {
+            continue;
+        };
+        let trimmed = obj.text.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().any(char::is_whitespace)
+            || !trimmed.chars().any(is_complex_script_char)
+        {
+            continue;
+        }
+        let base_h = (base_box[3] - base_box[1]).max(1.0);
+        let fs_px = obj.eff_fs_px.max(base_h).max(2.0);
+        let base_y1 = base_box[1];
+        let base_y2 = base_box[3];
+        let base_cy = 0.5 * (base_y1 + base_y2);
+        let mut cluster_x1 = base_box[0];
+        let mut cluster_x2 = base_box[2];
+
+        let mut j = k + 1;
+        while j < entries.len() {
+            let cont = &entries[j];
+            if cont.is_zero_area || cont.is_rotated || !cont.text.is_empty() {
+                break;
+            }
+            let Some(cb) = cont.dev_box else {
+                break;
+            };
+            let cont_cy = 0.5 * (cb[1] + cb[3]);
+            let gap_y = (cb[1].max(base_y1) - cb[3].min(base_y2)).max(0.0);
+            if (cont_cy - base_cy).abs() > 1.2 * fs_px && gap_y > 0.8 * fs_px {
+                break;
+            }
+            if cb[0] > cluster_x2 + 0.35 * fs_px || cb[2] < cluster_x1 - 0.35 * fs_px {
+                break;
+            }
+            cluster_x1 = cluster_x1.min(cb[0]);
+            cluster_x2 = cluster_x2.max(cb[2]);
+            j += 1;
+        }
+
+        if j > k + 1 {
+            hints
+                .cluster_extents
+                .insert(obj.sig, (cluster_x1, cluster_x2));
+            if let Some(after) = entries.get(j)
+                && !after.is_zero_area
+                && !after.is_rotated
+                && !after.text.trim().is_empty()
+                && let Some(ab) = after.dev_box
+            {
+                let after_cy = 0.5 * (ab[1] + ab[3]);
+                let eff_fs = fs_px.max(after.eff_fs_px).max((ab[3] - ab[1]).max(1.0));
+                let gap_x = ab[0] - cluster_x2;
+                if (after_cy - base_cy).abs() <= 0.85 * eff_fs
+                    && (-0.50 * eff_fs..0.22 * eff_fs).contains(&gap_x)
+                {
+                    hints.suppress_gen_space_sigs.insert(obj.sig);
+                }
+            }
+        }
+    }
+
+    hints
+}
+
+fn collect_complex_script_hints(
+    page: &PdfPage<'_>,
+    text_page: &PdfPageText<'_>,
+    affine: PageAffine,
+    img_w: u32,
+    img_h: u32,
+) -> ComplexScriptTextHints {
+    struct WalkCtx<'a> {
+        text_page: &'a PdfPageText<'a>,
+        affine: PageAffine,
+        px_scale: f64,
+        img_w: f32,
+        img_h: f32,
+        visited: usize,
+        truncated: bool,
+        sig_counts: HashMap<TextObjSig, usize>,
+        out: Vec<PaintTextMeta>,
+    }
+
+    impl WalkCtx<'_> {
+        fn walk_objects<'b>(
+            &mut self,
+            objects: impl Iterator<Item = PdfPageObject<'b>>,
+            is_form: bool,
+            transform: Matrix2D,
+            depth: usize,
+        ) {
+            if depth > 12 {
+                self.truncated = true;
+                return;
+            }
+            for obj in objects {
+                if self.visited >= MAX_COMPLEX_SCRIPT_WALK_OBJECTS {
+                    self.truncated = true;
+                    return;
+                }
+                self.visited += 1;
+                if obj.is_active().is_ok_and(|active| !active) {
+                    continue;
+                }
+                match obj.object_type() {
+                    PdfPageObjectType::XObjectForm => {
+                        if let PdfPageObject::XObjectForm(form) = obj {
+                            let fmat = form
+                                .matrix()
+                                .map(Matrix2D::from_pdf_matrix)
+                                .unwrap_or_default();
+                            let child_xform = if is_form {
+                                transform.compose(fmat)
+                            } else {
+                                fmat
+                            };
+                            self.walk_objects(form.iter(), true, child_xform, depth + 1);
+                            if self.truncated {
+                                return;
+                            }
+                        }
+                    }
+                    PdfPageObjectType::Text => {
+                        let PdfPageObject::Text(tobj) = obj else {
+                            continue;
+                        };
+                        if tobj.render_mode() == PdfPageTextRenderMode::Invisible {
+                            continue;
+                        }
+                        let sig = text_obj_sig(&tobj);
+                        *self.sig_counts.entry(sig).or_insert(0) += 1;
+                        let Ok(quad) = tobj.bounds() else {
+                            continue;
+                        };
+                        let rect = quad.to_rect();
+                        let left = f64::from(rect.left().value);
+                        let bottom = f64::from(rect.bottom().value);
+                        let right = f64::from(rect.right().value);
+                        let top = f64::from(rect.top().value);
+                        let (dx1, dy1, dx2, dy2) = if is_form {
+                            let corners = [
+                                transform.map_point(left, bottom),
+                                transform.map_point(right, bottom),
+                                transform.map_point(right, top),
+                                transform.map_point(left, top),
+                            ];
+                            self.affine.map_quad_bounds(&corners)
+                        } else {
+                            self.affine.map_rect(left, bottom, right, top)
+                        };
+                        if !dx1.is_finite()
+                            || !dy1.is_finite()
+                            || !dx2.is_finite()
+                            || !dy2.is_finite()
+                            || dx2 < 0.0
+                            || dy2 < 0.0
+                            || dx1 > self.img_w
+                            || dy1 > self.img_h
+                        {
+                            continue;
+                        }
+                        let is_zero_area = (dx2 - dx1) <= 0.25 || (dy2 - dy1) <= 0.25;
+                        let obj_mat = tobj
+                            .matrix()
+                            .map(Matrix2D::from_pdf_matrix)
+                            .unwrap_or_default();
+                        let full_mat = if is_form {
+                            transform.compose(obj_mat)
+                        } else {
+                            obj_mat
+                        };
+                        let is_rotated = self.affine.is_text_matrix_rotated(full_mat);
+                        let fs_pt = f64::from(tobj.unscaled_font_size().value.max(0.0))
+                            * full_mat.c.hypot(full_mat.d).max(1e-4);
+                        let raw_fs = (fs_pt * self.px_scale) as f32;
+                        let eff_fs_px = if raw_fs.is_finite() { raw_fs } else { 0.0 };
+                        let dev_box = (!is_zero_area).then_some([dx1, dy1, dx2, dy2]);
+                        let text = self.text_page.for_object(&tobj);
+                        self.out.push(PaintTextMeta {
+                            sig,
+                            dev_box,
+                            is_zero_area,
+                            is_rotated,
+                            eff_fs_px,
+                            text,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let px_scale = 0.5 * (affine.ax.hypot(affine.ay) + affine.bx.hypot(affine.by));
+    let mut ctx = WalkCtx {
+        text_page,
+        affine,
+        px_scale,
+        img_w: img_w as f32,
+        img_h: img_h as f32,
+        visited: 0,
+        truncated: false,
+        sig_counts: HashMap::new(),
+        out: Vec::new(),
+    };
+    ctx.walk_objects(page.objects().iter(), false, Matrix2D::default(), 0);
+    if ctx.truncated {
+        return ComplexScriptTextHints::default();
+    }
+    analyze_complex_script_text_objects(&ctx.out, Some(&ctx.sig_counts))
+}
+
 #[derive(Default)]
 struct WordAccumulator {
     chars: Vec<char>,
@@ -1265,6 +1798,16 @@ struct WordAccumulator {
 }
 
 impl WordAccumulator {
+    fn expand_current_x_bounds(&mut self, x1: f32, x2: f32) {
+        if !x1.is_finite() || !x2.is_finite() || x2 < x1 {
+            return;
+        }
+        if let Some(b) = &mut self.bbox {
+            b[0] = b[0].min(x1);
+            b[2] = b[2].max(x2);
+        }
+    }
+
     fn flush(&mut self, img_w: f32, img_h: f32, out: &mut Vec<OcrToken>) {
         if let (false, Some([x1, y1, x2, y2])) = (self.chars.is_empty(), self.bbox) {
             let raw: String = self.chars.drain(..).collect();
@@ -1313,6 +1856,7 @@ impl WordAccumulator {
 struct DecodedPdfChar {
     ch: char,
     bounds: Option<[f64; 4]>,
+    cluster_extent: Option<(TextObjSig, f32, f32)>,
 }
 
 /// Extract word-level [`OcrToken`]s in pixel coordinates matching an `(img_w, img_h)` page render.
@@ -1323,31 +1867,6 @@ pub fn extract_native_pdf_tokens(page: &PdfPage<'_>, img_w: u32, img_h: u32) -> 
     if img_w == 0 || img_h == 0 {
         return Vec::new();
     }
-    let mut decoded: Vec<DecodedPdfChar> = Vec::new();
-    let Some(counts) = scan_textpage_unicodes(page, |text_char, ch| {
-        if ch == '\0' || ch.is_whitespace() {
-            decoded.push(DecodedPdfChar { ch, bounds: None });
-            return;
-        }
-        let bounds = text_char
-            .loose_bounds()
-            .or_else(|_| text_char.tight_bounds())
-            .ok()
-            .and_then(|rect| {
-                let left = f64::from(rect.left().value);
-                let bottom = f64::from(rect.bottom().value);
-                let right = f64::from(rect.right().value);
-                let top = f64::from(rect.top().value);
-                (!(right <= left && top <= bottom)).then_some([left, bottom, right, top])
-            });
-        decoded.push(DecodedPdfChar { ch, bounds });
-    }) else {
-        return Vec::new();
-    };
-    if !is_usable_cmap_counts(counts.non_ws, counts.garbled, counts.unmapped) {
-        return Vec::new();
-    }
-
     let Ok((pw, ph)) = checked_pixels_size(img_w, img_h) else {
         return Vec::new();
     };
@@ -1372,6 +1891,106 @@ pub fn extract_native_pdf_tokens(page: &PdfPage<'_>, img_w: u32, img_h: u32) -> 
     let ay = (f64::from(iy1) - y0) / span64;
     let bx = (f64::from(ix2) - x0) / span64;
     let by = (f64::from(iy2) - y0) / span64;
+    let affine = PageAffine {
+        x0,
+        y0,
+        ax,
+        ay,
+        bx,
+        by,
+    };
+
+    let Ok(text_page) = page.text() else {
+        return Vec::new();
+    };
+    let mut has_complex_script = false;
+    let mut raw_stream: Vec<(usize, char)> = Vec::with_capacity(text_page.len().max(0) as usize);
+    let Some(counts) = scan_textpage_unicodes(&text_page, |raw_idx, ch| {
+        raw_stream.push((raw_idx, ch));
+        if !ch.is_whitespace() && is_complex_script_char(ch) {
+            has_complex_script = true;
+        }
+    }) else {
+        return Vec::new();
+    };
+    if !is_usable_cmap_counts(counts.non_ws, counts.garbled, counts.unmapped) {
+        return Vec::new();
+    }
+    let chars = text_page.chars();
+
+    let hints = if has_complex_script {
+        collect_complex_script_hints(page, &text_page, affine, img_w, img_h)
+    } else {
+        ComplexScriptTextHints::default()
+    };
+    let need_sig_lookup = !hints.is_empty();
+
+    let mut decoded: Vec<DecodedPdfChar> = Vec::with_capacity(raw_stream.len());
+    let mut last_sig: Option<TextObjSig> = None;
+    for (idx, ch) in raw_stream {
+        if ch == ' '
+            && !hints.suppress_gen_space_sigs.is_empty()
+            && last_sig.is_some_and(|sig| hints.suppress_gen_space_sigs.contains(&sig))
+        {
+            let is_gen = chars
+                .get(idx)
+                .ok()
+                .is_some_and(|tc| tc.is_generated().unwrap_or(false));
+            last_sig = None;
+            if is_gen {
+                continue;
+            }
+            decoded.push(DecodedPdfChar {
+                ch,
+                bounds: None,
+                cluster_extent: None,
+            });
+            continue;
+        }
+        if ch == '\0' || ch.is_whitespace() {
+            decoded.push(DecodedPdfChar {
+                ch,
+                bounds: None,
+                cluster_extent: None,
+            });
+            last_sig = None;
+            continue;
+        }
+        let Ok(text_char) = chars.get(idx) else {
+            continue;
+        };
+        let tobj_sig = if need_sig_lookup {
+            text_char.text_object().ok().map(|o| text_obj_sig(&o))
+        } else {
+            None
+        };
+        if tobj_sig.is_some_and(|sig| hints.ghost_mark_sigs.contains(&sig)) {
+            continue;
+        }
+        let bounds = text_char
+            .loose_bounds()
+            .or_else(|_| text_char.tight_bounds())
+            .ok()
+            .and_then(|rect| {
+                let left = f64::from(rect.left().value);
+                let bottom = f64::from(rect.bottom().value);
+                let right = f64::from(rect.right().value);
+                let top = f64::from(rect.top().value);
+                (!(right <= left && top <= bottom)).then_some([left, bottom, right, top])
+            });
+        let cluster_extent = tobj_sig.and_then(|sig| {
+            hints
+                .cluster_extents
+                .get(&sig)
+                .map(|&(ex1, ex2)| (sig, ex1, ex2))
+        });
+        last_sig = tobj_sig;
+        decoded.push(DecodedPdfChar {
+            ch,
+            bounds,
+            cluster_extent,
+        });
+    }
 
     assemble_native_pdf_tokens(&decoded, img_w, img_h, x0, y0, ax, ay, bx, by)
 }
@@ -1392,11 +2011,31 @@ fn assemble_native_pdf_tokens(
     let f_img_h = img_h as f32;
     let mut words = Vec::new();
     let mut acc = WordAccumulator::default();
+    let mut pending_extent: Option<(TextObjSig, f32, f32)> = None;
+    let mut split_extent_sig: Option<TextObjSig> = None;
 
-    for &DecodedPdfChar { ch, bounds } in decoded {
+    for &DecodedPdfChar {
+        ch,
+        bounds,
+        cluster_extent,
+    } in decoded
+    {
         if ch == '\0' || ch.is_whitespace() {
+            if let Some((_, ex1, ex2)) = pending_extent.take() {
+                acc.expand_current_x_bounds(ex1, ex2);
+            }
+            split_extent_sig = None;
             acc.flush(f_img_w, f_img_h, &mut words);
             continue;
+        }
+        if pending_extent
+            .is_some_and(|(p_sig, _, _)| cluster_extent.map(|(s, _, _)| s) != Some(p_sig))
+            && let Some((_, ex1, ex2)) = pending_extent.take()
+        {
+            acc.expand_current_x_bounds(ex1, ex2);
+        }
+        if split_extent_sig.is_some_and(|s| cluster_extent.map(|(cs, _, _)| cs) != Some(s)) {
+            split_extent_sig = None;
         }
         let Some([left, bottom, right, top]) = bounds else {
             continue;
@@ -1417,41 +2056,56 @@ fn assemble_native_pdf_tokens(
                 // PDFium emits the identical glyph box for each expanded code point; append
                 // directly without horizontal-gap flushing or altering `dir`.
                 acc.chars.push(ch);
+                if let Some(ext) = cluster_extent
+                    && split_extent_sig != Some(ext.0)
+                {
+                    pending_extent = Some(ext);
+                }
                 continue;
             }
             let prev_h = (cur_box[3] - cur_box[1]).max(2.0);
             let max_h = prev_h.max(ch_h);
-            let same_line =
-                (0.5 * (y1 + y2) - 0.5 * (cur_box[1] + cur_box[3])).abs() <= 0.5 * max_h;
-            if !same_line {
-                acc.flush(f_img_w, f_img_h, &mut words);
-            } else if is_unicode_combining_mark(ch)
+            let cy_diff = (0.5 * (y1 + y2) - 0.5 * (cur_box[1] + cur_box[3])).abs();
+            let ltr_gap = x1 - cur_box[2];
+            let rtl_gap = cur_box[0] - x2;
+            let floating_mark = is_unicode_combining_mark(ch)
+                && cy_diff <= 1.25 * max_h
                 && x1 >= cur_box[0] - 0.35 * max_h
-                && x2 <= cur_box[2] + 0.35 * max_h
-            {
+                && x2 <= cur_box[2] + 0.35 * max_h;
+            let prev_ch = acc.chars.last().copied();
+            let rtl_tight_same_line = is_arabic_script_char(ch)
+                && prev_ch.is_some_and(is_arabic_script_char)
+                && cy_diff <= 0.80 * max_h
+                && (-0.35 * max_h..=0.25 * max_h).contains(&rtl_gap);
+            let same_line = cy_diff <= 0.5 * max_h || rtl_tight_same_line;
+            let mut flushed = false;
+            if floating_mark {
                 // Combining mark attaches to current cluster without changing direction state.
+            } else if !same_line {
+                acc.flush(f_img_w, f_img_h, &mut words);
+                flushed = true;
             } else {
-                let ltr_gap = x1 - cur_box[2];
-                let rtl_gap = cur_box[0] - x2;
                 match acc.dir {
                     1 => {
                         if ltr_gap > 0.35 * max_h || ltr_gap < -0.5 * max_h {
                             acc.flush(f_img_w, f_img_h, &mut words);
+                            flushed = true;
                         }
                     }
                     -1 => {
                         if rtl_gap > 0.35 * max_h
-                            || rtl_gap < -0.25 * max_h
+                            || rtl_gap < -0.35 * max_h
                             || x2 > cur_box[2] + 0.25 * max_h
                         {
                             acc.flush(f_img_w, f_img_h, &mut words);
+                            flushed = true;
                         }
                     }
                     _ => {
                         let ltr_ok = (-0.5 * max_h..=0.35 * max_h).contains(&ltr_gap)
                             && x1 >= cur_box[0] - 0.15 * max_h
                             && x2 >= cur_box[2] - 0.15 * max_h;
-                        let rtl_ok = (-0.25 * max_h..=0.35 * max_h).contains(&rtl_gap)
+                        let rtl_ok = (-0.35 * max_h..=0.35 * max_h).contains(&rtl_gap)
                             && x1 <= cur_box[0] + 0.15 * max_h
                             && x2 <= cur_box[2] + 0.15 * max_h;
                         if ltr_ok && rtl_ok {
@@ -1466,15 +2120,30 @@ fn assemble_native_pdf_tokens(
                             acc.dir = -1;
                         } else {
                             acc.flush(f_img_w, f_img_h, &mut words);
+                            flushed = true;
                         }
                     }
                 }
             }
+            if flushed
+                && let Some((p_sig, _, _)) = pending_extent.take()
+                && cluster_extent.map(|(s, _, _)| s) == Some(p_sig)
+            {
+                split_extent_sig = Some(p_sig);
+            }
         }
 
         acc.push(ch, [x1, y1, x2, y2], raw_box);
+        if let Some(ext) = cluster_extent
+            && split_extent_sig != Some(ext.0)
+        {
+            pending_extent = Some(ext);
+        }
     }
 
+    if let Some((_, ex1, ex2)) = pending_extent.take() {
+        acc.expand_current_x_bounds(ex1, ex2);
+    }
     acc.flush(f_img_w, f_img_h, &mut words);
     words
 }
@@ -3041,6 +3710,7 @@ mod tests {
                 .map(|(idx, ch)| DecodedPdfChar {
                     ch,
                     bounds: map.get(&idx).copied(),
+                    cluster_extent: None,
                 })
                 .collect()
         };
@@ -3091,6 +3761,200 @@ mod tests {
             .map(|t| (t.text.as_str(), t.x1, t.x2))
             .collect();
         assert_eq!(rtl_got, vec![("سلام", 272.0, 339.0), ("لازم", 172.0, 236.0)]);
+    }
+
+    #[test]
+    fn complex_script_analysis_and_arabic_thai_token_assembly() {
+        let mk_sig = |id: u32| TextObjSig {
+            matrix_bits: [0, 0, 0, 0, id, 0],
+            bounds_bits: Some([id, 0, id + 10, 10]),
+            font_size_bits: 12.0_f32.to_bits(),
+            render_mode: 0,
+        };
+        let mk_meta =
+            |id: u32, dev_box: Option<[f32; 4]>, zero: bool, fs: f32, text: &str| PaintTextMeta {
+                sig: mk_sig(id),
+                dev_box,
+                is_zero_area: zero,
+                is_rotated: false,
+                eff_fs_px: fs,
+                text: text.to_owned(),
+            };
+
+        // 1. Stacked Thai vowel + tone mark ghosts suppressed; adjacent identical "ที่" preserved.
+        let thai_entries = vec![
+            mk_meta(1, Some([100.0, 200.0, 114.0, 218.0]), false, 20.0, "ที่"),
+            mk_meta(2, Some([103.0, 194.0, 113.0, 199.0]), false, 20.0, "ที่"),
+            mk_meta(3, Some([104.0, 188.0, 112.0, 193.0]), false, 20.0, "ที่"),
+            mk_meta(4, Some([130.0, 200.0, 144.0, 218.0]), false, 20.0, "ที่"),
+            // Tamil cluster with empty continuation + adjacent glyph (same word), then space boundary.
+            mk_meta(10, Some([144.0, 100.0, 163.0, 115.0]), false, 22.0, "மா "),
+            mk_meta(11, Some([165.0, 100.0, 180.0, 115.0]), false, 22.0, ""),
+            mk_meta(12, Some([180.5, 98.0, 199.0, 118.0]), false, 22.0, "ற்"),
+            mk_meta(13, Some([200.0, 100.0, 216.0, 115.0]), false, 22.0, "யே "),
+            mk_meta(14, Some([218.0, 100.0, 238.0, 115.0]), false, 22.0, ""),
+            mk_meta(15, None, true, 22.0, ""),
+            mk_meta(16, Some([246.0, 100.0, 264.0, 115.0]), false, 22.0, "மா "),
+            // Multi-word Arabic object must NEVER populate cluster_extents.
+            mk_meta(
+                20,
+                Some([300.0, 100.0, 380.0, 116.0]),
+                false,
+                18.0,
+                "اختبار نص",
+            ),
+            mk_meta(21, Some([381.0, 100.0, 390.0, 116.0]), false, 18.0, ""),
+        ];
+        let hints = analyze_complex_script_text_objects(&thai_entries, None);
+        assert!(!hints.ghost_mark_sigs.contains(&mk_sig(1)));
+        assert!(hints.ghost_mark_sigs.contains(&mk_sig(2)));
+        assert!(hints.ghost_mark_sigs.contains(&mk_sig(3)));
+        assert!(!hints.ghost_mark_sigs.contains(&mk_sig(4)));
+        assert_eq!(
+            hints.cluster_extents.get(&mk_sig(10)),
+            Some(&(144.0, 180.0))
+        );
+        assert!(hints.suppress_gen_space_sigs.contains(&mk_sig(10)));
+        assert_eq!(
+            hints.cluster_extents.get(&mk_sig(13)),
+            Some(&(200.0, 238.0))
+        );
+        assert!(!hints.suppress_gen_space_sigs.contains(&mk_sig(13)));
+        assert!(!hints.cluster_extents.contains_key(&mk_sig(20)));
+
+        // Rotated text objects must be ignored by both ghost suppression and cluster reconciliation.
+        let rotated_entries = vec![
+            PaintTextMeta {
+                is_rotated: true,
+                ..mk_meta(30, Some([100.0, 200.0, 114.0, 218.0]), false, 20.0, "ที่")
+            },
+            PaintTextMeta {
+                is_rotated: true,
+                ..mk_meta(31, Some([103.0, 194.0, 113.0, 199.0]), false, 20.0, "ที่")
+            },
+            PaintTextMeta {
+                is_rotated: true,
+                ..mk_meta(32, Some([144.0, 100.0, 163.0, 115.0]), false, 22.0, "மா ")
+            },
+            PaintTextMeta {
+                is_rotated: true,
+                ..mk_meta(33, Some([165.0, 100.0, 180.0, 115.0]), false, 22.0, "")
+            },
+        ];
+        assert!(analyze_complex_script_text_objects(&rotated_entries, None).is_empty());
+
+        // Aliased Form XObject signature (count == 2 because another instance sits off-page) must
+        // block both ghost suppression and cluster_extents expansion.
+        let mut aliased_counts = HashMap::new();
+        aliased_counts.insert(mk_sig(1), 1);
+        aliased_counts.insert(mk_sig(2), 2);
+        aliased_counts.insert(mk_sig(10), 2);
+        let aliased_hints =
+            analyze_complex_script_text_objects(&thai_entries, Some(&aliased_counts));
+        assert!(!aliased_hints.ghost_mark_sigs.contains(&mk_sig(2)));
+        assert!(!aliased_hints.cluster_extents.contains_key(&mk_sig(10)));
+
+        // Matrix2D::compose and PageAffine::is_text_matrix_rotated across upright and /Rotate 90 pages.
+        let parent = Matrix2D {
+            a: 2.0,
+            b: 0.0,
+            c: 0.0,
+            d: 2.0,
+            e: 10.0,
+            f: 20.0,
+        };
+        let child = Matrix2D {
+            a: 0.0,
+            b: 1.0,
+            c: -1.0,
+            d: 0.0,
+            e: 5.0,
+            f: 3.0,
+        };
+        let composed = parent.compose(child);
+        assert_eq!(composed.map_point(1.0, 2.0), (16.0, 28.0));
+
+        let upright_page = PageAffine {
+            x0: 0.0,
+            y0: 800.0,
+            ax: 2.0,
+            ay: 0.0,
+            bx: 0.0,
+            by: -2.0,
+        };
+        assert!(!upright_page.is_text_matrix_rotated(Matrix2D::default()));
+        assert!(upright_page.is_text_matrix_rotated(child));
+
+        let rot90_page = PageAffine {
+            x0: 0.0,
+            y0: 0.0,
+            ax: 0.0,
+            ay: 2.0,
+            bx: 2.0,
+            by: 0.0,
+        };
+        // On a /Rotate 90 page, a 90°-rotated text matrix renders horizontally upright on screen.
+        assert!(!rot90_page.is_text_matrix_rotated(child));
+        assert!(rot90_page.is_text_matrix_rotated(Matrix2D::default()));
+
+        // Complex-script gate excludes Latin punctuation & currency symbols.
+        for ch in ['’', '—', '•', '€', 'A'] {
+            assert!(!is_complex_script_char(ch));
+        }
+        for ch in ['\u{0306}', 'ف', 'क', 'ท', 'த'] {
+            assert!(is_complex_script_char(ch));
+        }
+
+        // 2. Arabic tight-ink pair ("في" with lowered final ي) stays one word, floating Thai
+        //    combining mark attaches to its base consonant, and mid-object flush does not bleed
+        //    pending cluster_extent backward into the second word.
+        let split_sig = mk_sig(99);
+        let decoded = vec![
+            DecodedPdfChar {
+                ch: 'ف',
+                bounds: Some([300.0, 100.0, 314.0, 114.0]),
+                cluster_extent: None,
+            },
+            DecodedPdfChar {
+                ch: 'ي',
+                bounds: Some([286.0, 109.0, 301.0, 123.0]),
+                cluster_extent: None,
+            },
+            DecodedPdfChar {
+                ch: ' ',
+                bounds: None,
+                cluster_extent: None,
+            },
+            DecodedPdfChar {
+                ch: 'จ',
+                bounds: Some([100.0, 200.0, 112.0, 214.0]),
+                cluster_extent: None,
+            },
+            DecodedPdfChar {
+                ch: '\u{0E31}',
+                bounds: Some([103.0, 188.0, 112.0, 194.0]),
+                cluster_extent: None,
+            },
+            DecodedPdfChar {
+                ch: ' ',
+                bounds: None,
+                cluster_extent: None,
+            },
+            DecodedPdfChar {
+                ch: 'ก',
+                bounds: Some([100.0, 300.0, 112.0, 314.0]),
+                cluster_extent: Some((split_sig, 100.0, 240.0)),
+            },
+            DecodedPdfChar {
+                ch: 'ข',
+                bounds: Some([220.0, 300.0, 232.0, 314.0]),
+                cluster_extent: Some((split_sig, 100.0, 240.0)),
+            },
+        ];
+        let toks = assemble_native_pdf_tokens(&decoded, 600, 600, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0);
+        let texts: Vec<&str> = toks.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(texts, vec!["في", "จั", "ก", "ข"]);
+        assert_eq!(toks[3].x1, 220.0);
     }
 
     #[test]

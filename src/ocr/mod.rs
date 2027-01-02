@@ -131,6 +131,55 @@ pub(crate) fn prioritize_probe_script(
     }
 }
 
+fn is_v6_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+    )
+}
+
+fn is_starved_wide_probe(wide_count: usize, starved_count: usize) -> bool {
+    wide_count >= 4 && starved_count >= 3 && (starved_count as f32 / wide_count as f32) >= 0.35
+}
+
+/// Find wide text crops where the default PP-OCRv6 probe produced near-empty or severely
+/// under-filled output (characteristic of non-Latin Cyrillic/Arabic/Indic/Korean lines read by
+/// the English/Latin/CJK model). Returns `(wide_crop_count, starved_indices)`.
+fn find_starved_wide_crop_indices(crops: &[RgbImage], lines: &[OcrRecLine]) -> (usize, Vec<usize>) {
+    let mut wide_count = 0usize;
+    let mut starved = Vec::new();
+    for (idx, (crop, line)) in crops.iter().zip(lines.iter()).enumerate() {
+        let (w, h) = crop.dimensions();
+        if h < 10 || w < 48 {
+            continue;
+        }
+        let aspect = (w as f32) / (h as f32);
+        if aspect < 3.0 {
+            continue;
+        }
+        wide_count += 1;
+        if !line.confidence.is_finite() || line.confidence < 0.65 {
+            starved.push(idx);
+            continue;
+        }
+        let alnum_len = line.text.chars().filter(|c| c.is_alphanumeric()).count();
+        let est_latin_chars = aspect * 1.4;
+        let cjk_count = line.text.chars().filter(|&c| is_v6_cjk_char(c)).count();
+        if cjk_count >= 2
+            && ((alnum_len as f32) + 1.5 * (cjk_count as f32)) >= 0.25 * est_latin_chars
+        {
+            continue;
+        }
+        let is_starved = alnum_len == 0
+            || (alnum_len <= 2 && aspect >= 5.0)
+            || ((alnum_len as f32) < 0.25 * est_latin_chars && aspect >= 6.0);
+        if is_starved {
+            starved.push(idx);
+        }
+    }
+    (wide_count, starved)
+}
+
 /// Evaluate whether recognized candidate `lines` satisfy native-script probe thresholds.
 ///
 /// Returns `Some((median_native_conf, native_chars, native_indices))` when `lines` contain at
@@ -2152,6 +2201,17 @@ impl AutoLangState {
         let v6_sample_text = v6_sample_parts.join(" ");
         let v6_confident_text = v6_confident_parts.join(" ");
         let v6_greek_chars = count_script_chars_for(&v6_sample_text, "el");
+        let (wide_probe_count, starved_probe_indices) =
+            find_starved_wide_crop_indices(probe_crops, &v6_lines);
+        let v6_starved = is_starved_wide_probe(wide_probe_count, starved_probe_indices.len());
+        let mut starved_mask = vec![false; probe_crops.len()];
+        if v6_starved {
+            for &idx in &starved_probe_indices {
+                if let Some(slot) = starved_mask.get_mut(idx) {
+                    *slot = true;
+                }
+            }
+        }
 
         let finish_v6 = |lock: bool,
                          set_uncertain: Option<bool>,
@@ -2189,7 +2249,8 @@ impl AutoLangState {
         };
 
         // Case A: Pure numeric/date page where v6 cleanly recognized almost every crop -> defer locking.
-        if v6_alpha_scores.len() < 2
+        if !v6_starved
+            && v6_alpha_scores.len() < 2
             && v6_med_all >= AUTO_NUMERIC_PAGE_MIN_CONF
             && v6_low_count <= 1
         {
@@ -2229,7 +2290,8 @@ impl AutoLangState {
         }
 
         // Case B: Clear PP-OCRv6 fast path -> zero extra candidate probes.
-        if v6_alpha_scores.len() >= 2
+        if !v6_starved
+            && v6_alpha_scores.len() >= 2
             && v6_med_alpha >= AUTO_FAST_PATH_MIN_CONF
             && v6_greek_chars < 3
             && v6_low_ratio < AUTO_MAX_FAST_PATH_LOW_RATIO
@@ -2237,7 +2299,8 @@ impl AutoLangState {
             return finish_v6(true, Some(false), false);
         }
 
-        let v6_credible = v6_alpha_scores.len() >= 2
+        let v6_credible = !v6_starved
+            && v6_alpha_scores.len() >= 2
             && v6_med_alpha >= AUTO_FALLBACK_LOCK_MIN_CONF
             && v6_low_ratio < AUTO_FALLBACK_LOCK_MAX_LOW_RATIO;
 
@@ -2264,7 +2327,9 @@ impl AutoLangState {
             .count();
         let mut active_180_probe = orientation_180.filter(|p| {
             !p.crops_180.is_empty()
-                && (v6_weighted_upright < ORIENT_HIGH_CONF_SHORTCIRCUIT || v6_non_empty_upright < 3)
+                && (v6_starved
+                    || v6_weighted_upright < ORIENT_HIGH_CONF_SHORTCIRCUIT
+                    || v6_non_empty_upright < 3)
         });
 
         let mut sa_v6_on_h: Option<f32> = None;
@@ -2274,7 +2339,14 @@ impl AutoLangState {
             }
             let val = if !raw_h_crops.is_empty() {
                 let h_lines = ops.recognize_v6(raw_h_crops, cancel_check)?;
-                weighted_rec_score(&h_lines, Some(raw_h_crops.len()))
+                let (h_wide, h_starved) = find_starved_wide_crop_indices(raw_h_crops, &h_lines);
+                if is_starved_wide_probe(h_wide, h_starved.len()) {
+                    0.0
+                } else {
+                    weighted_rec_score(&h_lines, Some(raw_h_crops.len()))
+                }
+            } else if v6_starved {
+                0.0
             } else {
                 v6_weighted_upright
             };
@@ -2286,7 +2358,12 @@ impl AutoLangState {
         let best_180_code: Option<String> = None;
         if let Some(ref mut probe_180) = active_180_probe {
             let v6_180_lines = ops.recognize_v6(probe_180.crops_180, cancel_check)?;
-            let sb_v6 = weighted_rec_score(&v6_180_lines, Some(probe_180.crops_180.len()));
+            let (w180, s180) = find_starved_wide_crop_indices(probe_180.crops_180, &v6_180_lines);
+            let sb_v6 = if is_starved_wide_probe(w180, s180.len()) {
+                0.0
+            } else {
+                weighted_rec_score(&v6_180_lines, Some(probe_180.crops_180.len()))
+            };
             best_180_score = sb_v6;
             if sb_v6 >= ORIENT_180_MIN_SCORE {
                 let sa_h = get_sa_v6_on_h(&mut sa_v6_on_h, probe_180.raw_h_crops)?;
@@ -2309,8 +2386,17 @@ impl AutoLangState {
 
         let mut ranked_for_cand: Vec<usize> = (0..probe_crops.len()).collect();
         ranked_for_cand.sort_by(|&a, &b| {
-            v6_all_scores[a]
-                .total_cmp(&v6_all_scores[b])
+            let sa = if starved_mask[a] {
+                0.0
+            } else {
+                v6_all_scores[a]
+            };
+            let sb = if starved_mask[b] {
+                0.0
+            } else {
+                v6_all_scores[b]
+            };
+            sa.total_cmp(&sb)
                 .then_with(|| probe_crops[b].width().cmp(&probe_crops[a].width()))
         });
         ranked_for_cand.truncate(AUTO_PROBE_CAND_CROPS);
@@ -2324,8 +2410,34 @@ impl AutoLangState {
             .map(|&i| probe_crops[i].clone())
             .collect();
         let v6_cand_scores: Vec<f32> = ranked_for_cand.iter().map(|&i| v6_all_scores[i]).collect();
+        let v6_cand_eff_scores: Vec<f32> = ranked_for_cand
+            .iter()
+            .map(|&i| {
+                if starved_mask[i] {
+                    0.0
+                } else {
+                    v6_all_scores[i]
+                }
+            })
+            .collect();
+        let starved_cand_positions: Vec<usize> = ranked_for_cand
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, &orig_idx)| starved_mask[orig_idx].then_some(pos))
+            .collect();
+        let v6_starved_alnum: usize = starved_cand_positions
+            .iter()
+            .map(|&pos| {
+                v6_lines[ranked_for_cand[pos]]
+                    .text
+                    .chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .count()
+            })
+            .sum();
         let v6_cand_baseline = median_f32(&v6_cand_scores);
-        let low_v6_indices: Vec<usize> = v6_cand_scores
+        let v6_cand_eff_baseline = median_f32(&v6_cand_eff_scores);
+        let low_v6_indices: Vec<usize> = v6_cand_eff_scores
             .iter()
             .enumerate()
             .filter_map(|(idx, &s)| (s < AUTO_LOW_CONF_THRESHOLD).then_some(idx))
@@ -2376,19 +2488,18 @@ impl AutoLangState {
                         st.best_upright_cand_weighted = sa_cand;
                     }
                 }
-                let matched: Vec<f32> = outcome
+                let matched_raw: Vec<f32> = outcome
                     .native_indices
                     .iter()
                     .filter_map(|&idx| v6_cand_scores.get(idx).copied())
                     .collect();
-                let cand_baseline = if matched.is_empty() {
+                let raw_baseline = if matched_raw.is_empty() {
                     v6_cand_baseline
                 } else {
-                    median_f32(&matched)
+                    median_f32(&matched_raw)
                 };
                 let cand_score = outcome.score;
                 let cand_chars = outcome.native_chars;
-                let margin = cand_score - cand_baseline;
                 let total_alpha = outcome
                     .sample_text
                     .chars()
@@ -2399,6 +2510,31 @@ impl AutoLangState {
                     .chars()
                     .filter(|c| c.is_alphanumeric())
                     .count();
+                let cand_starved_alnum: usize = starved_cand_positions
+                    .iter()
+                    .filter_map(|&pos| outcome.lines.get(pos))
+                    .map(|l| l.text.chars().filter(|c| c.is_alphanumeric()).count())
+                    .sum();
+                let cand_baseline = if v6_starved
+                    && !starved_cand_positions.is_empty()
+                    && cand_chars >= 12
+                    && cand_starved_alnum
+                        >= ((v6_starved_alnum as f32) * 2.0).ceil().max(15.0) as usize
+                {
+                    let matched_eff: Vec<f32> = outcome
+                        .native_indices
+                        .iter()
+                        .filter_map(|&idx| v6_cand_eff_scores.get(idx).copied())
+                        .collect();
+                    if matched_eff.is_empty() {
+                        v6_cand_eff_baseline
+                    } else {
+                        median_f32(&matched_eff)
+                    }
+                } else {
+                    raw_baseline
+                };
+                let margin = cand_score - cand_baseline;
                 let core_ratio_credible = total_alpha > 0
                     && (cand_chars as f32 / total_alpha as f32) >= 0.70
                     && (total_alnum == 0 || (cand_chars as f32 / total_alnum as f32) >= 0.45);
@@ -2982,6 +3118,260 @@ mod tests {
         assert!(state_cap.is_locked());
         assert_eq!(state_cap.detected_code().as_deref(), Some("en"));
         assert!(state_cap.is_uncertain());
+    }
+
+    #[test]
+    fn starved_wide_non_latin_crops_bypass_v6_fast_path_and_lock_cyrillic() {
+        let en_cfg = resolve_ocr_language_by_name(Some("en"), None).unwrap();
+        let ru_cfg = resolve_ocr_language_by_name(Some("ru"), None).unwrap();
+        let wide_crops: Vec<RgbImage> = (0..6)
+            .map(|_| RgbImage::from_pixel(300, 24, image::Rgb([255, 255, 255])))
+            .collect();
+        let make_lines = |pairs: &[(&str, f32)]| -> Vec<OcrRecLine> {
+            pairs
+                .iter()
+                .map(|(t, c)| OcrRecLine {
+                    text: (*t).to_owned(),
+                    confidence: *c,
+                })
+                .collect()
+        };
+
+        struct StarvedMockOps {
+            v6: Vec<OcrRecLine>,
+            ru_cfg: Option<ResolvedOcrLanguage>,
+            ru_lines: Vec<OcrRecLine>,
+            probed_cands: std::sync::atomic::AtomicUsize,
+        }
+        impl AutoProbeOps for StarvedMockOps {
+            type Winner = ();
+            fn recognize_v6(
+                &self,
+                crops: &[RgbImage],
+                _: Option<CancelCheck<'_>>,
+            ) -> Result<Vec<OcrRecLine>> {
+                Ok(self.v6.iter().take(crops.len()).cloned().collect())
+            }
+            fn probe_candidate(
+                &self,
+                crops: &[RgbImage],
+                cand_code: &str,
+                _: Option<CancelCheck<'_>>,
+            ) -> Result<Option<ProbeCandidateOutcome<Self::Winner>>> {
+                self.probed_cands
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if cand_code == "cyrillic"
+                    && let Some(ref cfg) = self.ru_cfg
+                    && let Some((score, native_chars, native_indices)) =
+                        evaluate_candidate_native_lines(&self.ru_lines, cand_code, crops.len())
+                {
+                    let sample_text = self
+                        .ru_lines
+                        .iter()
+                        .map(|l| l.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    Ok(Some(ProbeCandidateOutcome {
+                        score,
+                        native_chars,
+                        cfg: cfg.clone(),
+                        sample_text,
+                        lines: self.ru_lines.clone(),
+                        rec: (),
+                        native_indices,
+                    }))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn recognize_winner(
+                &self,
+                _: &Self::Winner,
+                crops: &[RgbImage],
+                _: Option<CancelCheck<'_>>,
+            ) -> Result<Vec<OcrRecLine>> {
+                Ok(vec![
+                    OcrRecLine {
+                        text: "Вардарска Дивизија".to_owned(),
+                        confidence: 0.92,
+                    };
+                    crops.len()
+                ])
+            }
+        }
+
+        // 1. PP-OCRv6 emits high-conf 1-2 char homoglyphs on wide 300x24 Cyrillic lines ->
+        //    must be flagged starved, skip Case B fast-path, probe Cyrillic, and lock "ru".
+        let starved_ops = StarvedMockOps {
+            v6: make_lines(&[
+                ("12", 0.93),
+                ("AH", 0.91),
+                ("OM", 0.90),
+                ("", 0.0),
+                ("P", 0.89),
+                ("X", 0.88),
+            ]),
+            ru_cfg: Some(ru_cfg),
+            ru_lines: make_lines(&[
+                ("Поред наше Дивизије", 0.92),
+                ("Вардарска Дивизија", 0.91),
+                ("Драгутин Милутиновић", 0.90),
+                ("у Ђаковици је било", 0.91),
+                ("пуно других јединица", 0.92),
+                ("главна јединица била", 0.90),
+            ]),
+            probed_cands: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let state_ru = AutoLangState::new();
+        let (code, _) = state_ru
+            .resolve_crops_decision_with_ops(
+                &wide_crops,
+                &[],
+                &en_cfg,
+                None,
+                None,
+                vec!["cyrillic".to_owned()],
+                vec![],
+                None,
+                None,
+                None,
+                &starved_ops,
+            )
+            .unwrap();
+        assert_eq!(code, "ru");
+        assert!(state_ru.is_locked());
+        assert_eq!(
+            starved_ops
+                .probed_cands
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        // 2. Normal wide English lines must NOT be flagged starved -> Case B fast-path with 0 probes.
+        let en_ops = StarvedMockOps {
+            v6: make_lines(&[
+                ("Quarterly Revenue Summary", 0.96),
+                ("Operating Expenses Total", 0.95),
+                ("North America Commercial", 0.94),
+                ("Gross Operating Margin", 0.95),
+                ("Customer Support Costs", 0.93),
+                ("Consolidated Net Income", 0.96),
+            ]),
+            ru_cfg: None,
+            ru_lines: Vec::new(),
+            probed_cands: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let state_en = AutoLangState::new();
+        let (code_en, _) = state_en
+            .resolve_crops_decision_with_ops(
+                &wide_crops,
+                &[],
+                &en_cfg,
+                None,
+                None,
+                vec!["cyrillic".to_owned()],
+                vec![],
+                None,
+                None,
+                None,
+                &en_ops,
+            )
+            .unwrap();
+        assert_eq!(code_en, "en");
+        assert!(state_en.is_locked());
+        assert_eq!(
+            en_ops
+                .probed_cands
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // 3. Credible multi-char Japanese/Chinese text in wide crops must NOT be flagged starved,
+        //    whereas low-confidence CJK, single-glyph CJK hallucinations, and Korean Hangul MUST be.
+        let (_, cjk_starved) = find_starved_wide_crop_indices(
+            &wide_crops,
+            &make_lines(&[
+                ("売上高", 0.95),
+                ("営業利益", 0.94),
+                ("経常利益", 0.93),
+                ("当期純利益", 0.96),
+                ("総資産", 0.94),
+                ("純資産", 0.95),
+            ]),
+        );
+        assert!(cjk_starved.is_empty());
+
+        let (_, cjk_halluc_starved) = find_starved_wide_crop_indices(
+            &wide_crops,
+            &make_lines(&[
+                ("一", 0.89),       // single Han stroke hallucination
+                ("売上高", 0.45),   // low-conf CJK
+                ("합계", 0.92),     // Korean Hangul (non-v6 script)
+                ("口", 0.86),       // single Han stroke hallucination
+                ("金額", f32::NAN), // non-finite conf
+                ("총액", 0.91),     // Korean Hangul
+            ]),
+        );
+        assert_eq!(cjk_halluc_starved, vec![0, 1, 2, 3, 4, 5]);
+
+        // 4. Mixed bilingual/numeric table (4 starved wide Cyrillic headers + 6 non-starved
+        //    numeric/English cells): the 2.0x alnum gate evaluates strictly over starved crops so
+        //    non-starved numeric cells never drown out Cyrillic recovery.
+        let mut mixed_crops: Vec<RgbImage> = (0..4)
+            .map(|_| RgbImage::from_pixel(300, 24, image::Rgb([255, 255, 255])))
+            .collect();
+        mixed_crops
+            .extend((0..6).map(|_| RgbImage::from_pixel(90, 24, image::Rgb([255, 255, 255]))));
+        let mixed_v6 = make_lines(&[
+            ("12", 0.92),
+            ("AH", 0.91),
+            ("OM", 0.90),
+            ("P", 0.89),
+            ("2026-01-15", 0.98),
+            ("INV-004821", 0.97),
+            ("USD 14,500", 0.98),
+            ("SKU-998812", 0.96),
+            ("QTY 12,340", 0.97),
+            ("TAX 08.50%", 0.96),
+        ]);
+        // Ranked order puts the 4 starved crops first (0..4), then the 6 non-starved numeric cells.
+        let mixed_ru_lines = make_lines(&[
+            ("Поред наше Дивизије", 0.92),
+            ("Вардарска Дивизија", 0.91),
+            ("Драгутин Милутиновић", 0.90),
+            ("главна јединица била", 0.91),
+            ("2026-01", 0.95),
+            ("004821", 0.94),
+            ("14,500", 0.96),
+            ("998812", 0.95),
+            ("12,340", 0.95),
+            ("08.50%", 0.94),
+        ]);
+        let mixed_ru_cfg = resolve_ocr_language_by_name(Some("ru"), None).unwrap();
+        let mixed_ops = StarvedMockOps {
+            v6: mixed_v6,
+            ru_cfg: Some(mixed_ru_cfg),
+            ru_lines: mixed_ru_lines,
+            probed_cands: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let state_mixed = AutoLangState::new();
+        let (code_mixed, _) = state_mixed
+            .resolve_crops_decision_with_ops(
+                &mixed_crops,
+                &[],
+                &en_cfg,
+                None,
+                None,
+                vec!["cyrillic".to_owned()],
+                vec![],
+                None,
+                None,
+                None,
+                &mixed_ops,
+            )
+            .unwrap();
+        assert_eq!(code_mixed, "ru");
+        assert!(state_mixed.is_locked());
     }
 
     #[test]

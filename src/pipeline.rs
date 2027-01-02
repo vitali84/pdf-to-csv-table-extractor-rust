@@ -602,6 +602,8 @@ struct PageDiagnostics {
     layout_labels: BTreeMap<String, usize>,
     ocr_invoked: bool,
     ocr_token_count: usize,
+    ocr_horiz_token_count: usize,
+    ocr_vert_token_count: usize,
     zero_table_fallback: bool,
     borderless_prose_rejected: usize,
 }
@@ -612,6 +614,30 @@ impl PageDiagnostics {
         for reg in &layout_res.regions {
             *self.layout_labels.entry(reg.label.clone()).or_insert(0) += 1;
         }
+    }
+
+    fn record_ocr_token_orientations(&mut self, tokens: &[OcrToken]) {
+        for tok in tokens {
+            let trimmed = tok.text.trim();
+            if trimmed.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
+                continue;
+            }
+            let w = tok.width();
+            let h = tok.height();
+            if !w.is_finite() || !h.is_finite() || w <= 6.0 || h <= 6.0 {
+                continue;
+            }
+            if h >= 1.35 * w {
+                self.ocr_vert_token_count += 1;
+            } else if w >= 1.15 * h {
+                self.ocr_horiz_token_count += 1;
+            }
+        }
+    }
+
+    fn ocr_tokens_predominantly_vertical(&self) -> bool {
+        self.ocr_vert_token_count >= 4
+            && self.ocr_vert_token_count >= 2 * self.ocr_horiz_token_count + 2
     }
 
     fn reset(&mut self) {
@@ -1656,7 +1682,12 @@ fn extract_oriented_layout_and_fallback_with_ops<O: PageFlowOps>(
         probe_fallback_override = Some((probe_outcome.rotated_angle, probe_outcome.debug_image));
     }
 
-    if !extracted.is_empty() {
+    let sideways_misoriented = rotated_initially
+        && orig.is_some()
+        && matches!(work_page.rotation_angle, 90 | 270)
+        && diag.ocr_tokens_predominantly_vertical();
+
+    if !extracted.is_empty() && !sideways_misoriented {
         AutoLangState::commit_tentative(ctx.auto_state.as_ref(), tentative_auto.as_ref());
         let used_native = !allow_ocr || (use_native_layer && !any_ocr_ran);
         let (rotated_angle, debug_image) = probe_fallback_override.unwrap_or_else(|| {
@@ -1678,11 +1709,11 @@ fn extract_oriented_layout_and_fallback_with_ops<O: PageFlowOps>(
         });
     }
 
-    // If `doc_ori` rotated the page and layout/extraction yielded 0 tables, verify the
-    // original upright 0° page first before running zero-table borderless OCR fallback
-    // (avoids wasting OCR on a sideways misrotation when upright 0° has a clean table).
+    // If `doc_ori` rotated the page and layout/extraction yielded 0 tables — or a 90°/270°
+    // turn produced predominantly vertical OCR tokens — verify the original upright 0° page
+    // first before committing the sideways result.
     if rotated_initially
-        && extracted.is_empty()
+        && (extracted.is_empty() || sideways_misoriented)
         && let Some(orig_in) = orig
     {
         ctx.check_cancelled()?;
@@ -1731,7 +1762,7 @@ fn extract_oriented_layout_and_fallback_with_ops<O: PageFlowOps>(
                 scratch,
             )?;
             orig_ocr = orig_any_ocr;
-            if !orig_extracted.is_empty() {
+            if !orig_extracted.is_empty() && !diag.ocr_tokens_predominantly_vertical() {
                 AutoLangState::commit_tentative(ctx.auto_state.as_ref(), orig_auto.as_ref());
                 let used_native = !allow_ocr || (orig_in.use_native && !orig_ocr);
                 return Ok(PageOutcome {
@@ -1748,7 +1779,10 @@ fn extract_oriented_layout_and_fallback_with_ops<O: PageFlowOps>(
         }
 
         let mut orig_diag_snapshot = diag.clone();
+        let mut deferred_sideways_fallback: Option<Vec<ExtractedTable>> = None;
         if !probe_ran_fallback
+            && !sideways_misoriented
+            && extracted.is_empty()
             && allow_zero_table_fallback
             && allow_ocr
             && config.borderless_tables
@@ -1764,7 +1798,9 @@ fn extract_oriented_layout_and_fallback_with_ops<O: PageFlowOps>(
                 &mut diag,
                 &PageFlowOcrAdapter(ops),
             )?;
-            if !rot_fallback.is_empty() {
+            let fb_sideways = matches!(work_page.rotation_angle, 90 | 270)
+                && diag.ocr_tokens_predominantly_vertical();
+            if !rot_fallback.is_empty() && !fb_sideways {
                 AutoLangState::commit_tentative(ctx.auto_state.as_ref(), tentative_auto.as_ref());
                 let rotated_angle = matches!(work_page.rotation_angle, 90 | 180 | 270)
                     .then_some(work_page.rotation_angle);
@@ -1778,6 +1814,9 @@ fn extract_oriented_layout_and_fallback_with_ops<O: PageFlowOps>(
                     debug_image: keep_debug.then_some(work_page.image),
                     diagnostics: diag,
                 });
+            }
+            if !rot_fallback.is_empty() {
+                deferred_sideways_fallback = Some(rot_fallback);
             }
             rot_diag_snapshot = diag.clone();
         }
@@ -1800,7 +1839,7 @@ fn extract_oriented_layout_and_fallback_with_ops<O: PageFlowOps>(
             )?;
             orig_diag_snapshot = diag.clone();
             orig_ocr |= orig_diag_snapshot.ocr_invoked;
-            if !orig_fallback.is_empty() {
+            if !orig_fallback.is_empty() && !diag.ocr_tokens_predominantly_vertical() {
                 AutoLangState::commit_tentative(ctx.auto_state.as_ref(), orig_auto.as_ref());
                 return Ok(PageOutcome {
                     page_number,
@@ -1815,7 +1854,14 @@ fn extract_oriented_layout_and_fallback_with_ops<O: PageFlowOps>(
             }
         }
 
-        if !orig_ocr {
+        if let Some(fb_tables) = deferred_sideways_fallback {
+            extracted = fb_tables;
+            any_ocr_ran = true;
+        }
+
+        let rot_is_sideways_vertical = matches!(work_page.rotation_angle, 90 | 270)
+            && rot_diag_snapshot.ocr_tokens_predominantly_vertical();
+        if !extracted.is_empty() || (!orig_ocr && !rot_is_sideways_vertical) {
             diag = rot_diag_snapshot;
             AutoLangState::commit_tentative(ctx.auto_state.as_ref(), tentative_auto.as_ref());
             let used_native = !allow_ocr || (use_native_layer && !any_ocr_ran && !diag.ocr_invoked);
@@ -2352,6 +2398,7 @@ fn invoke_selective_ocr_with_ops<O: LayoutOcrOps>(
         cached_upgrade,
     )?;
     diag.ocr_token_count += tokens.len();
+    diag.record_ocr_token_orientations(&tokens);
     Ok(tokens)
 }
 
@@ -7402,6 +7449,368 @@ mod tests {
         .unwrap();
         assert_eq!(*hi_ops.seen_probe_enabled.lock().unwrap(), vec![false]);
         assert_eq!(out_hi.rotated_angle, Some(270));
+
+        // 3. High-confidence (0.94) mistaken 90°/270° doc_ori turn whose OCR tokens come out
+        //    predominantly vertical must roll back to upright 0° (rotated_angle == None)
+        //    without enabling expensive orientation_probe.
+        struct SidewaysRollbackOps {
+            seen_angles: Mutex<Vec<i32>>,
+            seen_probe_enabled: Mutex<Vec<bool>>,
+        }
+        impl PageFlowOps for SidewaysRollbackOps {
+            fn predict_orientation(
+                &self,
+                _rgb: &RgbImage,
+                _ctx: &PipelineContext<'_>,
+            ) -> Result<OrientationPrediction> {
+                Ok(OrientationPrediction {
+                    angle_deg: 270,
+                    rotate_cw_to_upright: 90,
+                    confidence: 0.94,
+                })
+            }
+            fn detect_layout(
+                &self,
+                _rgb: &RgbImage,
+                _ctx: &PipelineContext<'_>,
+            ) -> Result<PageLayoutResult> {
+                Ok(PageLayoutResult::default())
+            }
+            fn extract_regions(
+                &self,
+                work_page: &PageImage,
+                _work_gray: &GrayImage,
+                _ctx: &PipelineContext<'_>,
+                _layout_res: &PageLayoutResult,
+                _bordered_grids: &[DetectedGrid],
+                _use_native_layer: bool,
+                _allow_ocr: bool,
+                orientation_probe: Option<&mut Option<i32>>,
+                diag: &mut PageDiagnostics,
+                _scratch: &mut BorderedScratch,
+            ) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)> {
+                self.seen_angles
+                    .lock()
+                    .unwrap()
+                    .push(work_page.rotation_angle);
+                self.seen_probe_enabled
+                    .lock()
+                    .unwrap()
+                    .push(orientation_probe.is_some());
+                diag.ocr_invoked = true;
+                if work_page.rotation_angle == 90 {
+                    let vtoks: Vec<OcrToken> = (0..5)
+                        .map(|i| {
+                            let x = 40.0 + i as f32 * 40.0;
+                            OcrToken::new("McDonald's", x, 40.0, x + 20.0, 220.0)
+                        })
+                        .collect();
+                    diag.record_ocr_token_orientations(&vtoks);
+                    let bad = ExtractedTable::new(
+                        1,
+                        1,
+                        vec![vec!["sideways".to_owned(), "noise".to_owned()]],
+                    );
+                    Ok((vec![bad], true, None))
+                } else {
+                    let htoks: Vec<OcrToken> = (0..5)
+                        .map(|i| {
+                            let y = 40.0 + i as f32 * 40.0;
+                            OcrToken::new("McDonald's", 40.0, y, 220.0, y + 20.0)
+                        })
+                        .collect();
+                    diag.record_ocr_token_orientations(&htoks);
+                    let good =
+                        ExtractedTable::new(1, 1, vec![vec!["QTY".to_owned(), "ITEM".to_owned()]]);
+                    Ok((vec![good], true, None))
+                }
+            }
+        }
+        let sw_ops = SidewaysRollbackOps {
+            seen_angles: Mutex::new(Vec::new()),
+            seen_probe_enabled: Mutex::new(Vec::new()),
+        };
+        let out_sw = process_page_with_ops(
+            PageImage::new(1, 0, make_non_blank_rgb(600, 800), PageSourceMode::Image),
+            &ctx,
+            false,
+            &mut scratch,
+            &sw_ops,
+        )
+        .unwrap();
+        assert_eq!(*sw_ops.seen_angles.lock().unwrap(), vec![90, 0]);
+        assert_eq!(
+            *sw_ops.seen_probe_enabled.lock().unwrap(),
+            vec![false, false]
+        );
+        assert_eq!(out_sw.rotated_angle, None);
+        assert_eq!(out_sw.tables.len(), 1);
+        assert_eq!(out_sw.tables[0].rows[0], vec!["QTY", "ITEM"]);
+    }
+
+    #[test]
+    fn sideways_orientation_diagnostics_fb_rollback_backup_and_auto_lang_isolation() {
+        // 1. Token orientation accounting ignores NaN/Inf, tiny (<=6px), and 1-char punctuation,
+        //    and does NOT flag a valid rotated matrix table with vertical headers + short horizontal cells.
+        let mut diag = PageDiagnostics::default();
+        diag.record_ocr_token_orientations(&[
+            OcrToken::new("|", 10.0, 10.0, 22.0, 120.0),
+            OcrToken::new("AB", 10.0, 10.0, 15.0, 80.0), // w=5 <= 6 ignored
+            OcrToken::new("CD", f32::NAN, 10.0, 40.0, 120.0),
+            OcrToken::new("EF", 10.0, 10.0, 30.0, f32::INFINITY),
+        ]);
+        assert_eq!(diag.ocr_vert_token_count, 0);
+        assert_eq!(diag.ocr_horiz_token_count, 0);
+        assert!(!diag.ocr_tokens_predominantly_vertical());
+
+        // Valid matrix table: 6 rotated vertical column headers + 4 short horizontal cells ("Q1", "10").
+        let mut matrix_diag = PageDiagnostics::default();
+        for i in 0..6 {
+            let x = 20.0 + i as f32 * 30.0;
+            matrix_diag.record_ocr_token_orientations(&[OcrToken::new(
+                "Header",
+                x,
+                10.0,
+                x + 18.0,
+                100.0,
+            )]);
+        }
+        for i in 0..4 {
+            let y = 120.0 + i as f32 * 25.0;
+            matrix_diag.record_ocr_token_orientations(&[OcrToken::new(
+                "Q1",
+                20.0,
+                y,
+                44.0,
+                y + 18.0, // w=24 >= 1.15 * 18 = 20.7
+            )]);
+        }
+        assert_eq!(matrix_diag.ocr_vert_token_count, 6);
+        assert_eq!(matrix_diag.ocr_horiz_token_count, 4);
+        assert!(!matrix_diag.ocr_tokens_predominantly_vertical());
+
+        let en_cfg = crate::languages::resolve_ocr_language_by_name(Some("en"), None).unwrap();
+        let ru_cfg = crate::languages::resolve_ocr_language_by_name(Some("ru"), None).unwrap();
+        let cfg = ExtractionConfig {
+            device: DeviceMode::Cpu,
+            ocr_lang: "auto".to_owned(),
+            layout: LayoutMode::Auto,
+            borderless_tables: true,
+            auto_rotate: true,
+            deskew: false,
+            workers: 1,
+            ..Default::default()
+        };
+        let acc_wrap = cpu_acc_wrap();
+        let mut scratch = BorderedScratch::default();
+
+        // 2. Zero-table borderless fallback sideways rollback (`fb_sideways`):
+        //    90° fallback produces vertical tokens + pollutes tentative_auto -> rolls back to 0°
+        //    fallback which extracts clean horizontal table and commits orig_auto ("en").
+        struct FbSidewaysOps {
+            en_cfg: crate::languages::ResolvedOcrLanguage,
+            ru_cfg: crate::languages::ResolvedOcrLanguage,
+            orig_extracts_table: bool,
+            orig_runs_ocr: bool,
+            extract_returns_backup: bool,
+        }
+        impl PageFlowOps for FbSidewaysOps {
+            fn predict_orientation(
+                &self,
+                _rgb: &RgbImage,
+                _ctx: &PipelineContext<'_>,
+            ) -> Result<OrientationPrediction> {
+                Ok(OrientationPrediction {
+                    angle_deg: 270,
+                    rotate_cw_to_upright: 90,
+                    confidence: 0.95,
+                })
+            }
+            fn detect_layout(
+                &self,
+                rgb: &RgbImage,
+                _ctx: &PipelineContext<'_>,
+            ) -> Result<PageLayoutResult> {
+                if !self.orig_runs_ocr && rgb.width() < rgb.height() {
+                    // Upright 0° looks like a prose page (tall text block) -> skips fallback OCR.
+                    return Ok(PageLayoutResult {
+                        regions: vec![LayoutRegion {
+                            label: "text".to_owned(),
+                            score: 0.95,
+                            x1: 20.0,
+                            y1: 20.0,
+                            x2: (rgb.width() - 20) as f32,
+                            y2: (rgb.height() - 20) as f32,
+                        }],
+                        ..Default::default()
+                    });
+                }
+                // Full-frame picture triggers layout-blind zero-table borderless fallback.
+                Ok(PageLayoutResult {
+                    pictures: vec![LayoutRegion {
+                        label: "picture".to_owned(),
+                        score: 0.92,
+                        x1: 0.0,
+                        y1: 0.0,
+                        x2: rgb.width() as f32,
+                        y2: rgb.height() as f32,
+                    }],
+                    ..Default::default()
+                })
+            }
+            fn dispatch_selective_ocr(
+                &self,
+                work_page: &PageImage,
+                ctx: &PipelineContext<'_>,
+                _grids: &[DetectedGrid],
+                _detect_borderless: bool,
+                _crop_box: Option<RoiRect>,
+                _orientation_probe: Option<&mut Option<i32>>,
+                _cached_upgrade: &mut Option<(PageImage, f32, f32, f32, f32)>,
+            ) -> Result<Vec<OcrToken>> {
+                let auto = ctx.auto_state.as_ref().unwrap();
+                if work_page.rotation_angle == 90 {
+                    auto.set_test_state(
+                        Some(self.ru_cfg.clone()),
+                        Some("ru".to_owned()),
+                        true,
+                        true,
+                        2,
+                    );
+                    Ok((0..6)
+                        .map(|i| {
+                            let x = 40.0 + i as f32 * 50.0;
+                            OcrToken::new("Vertical", x, 40.0, x + 20.0, 200.0)
+                        })
+                        .collect())
+                } else {
+                    auto.set_test_state(
+                        Some(self.en_cfg.clone()),
+                        Some("en".to_owned()),
+                        true,
+                        false,
+                        0,
+                    );
+                    if !self.orig_extracts_table {
+                        return Ok(Vec::new());
+                    }
+                    Ok(vec![
+                        OcrToken::new("Item", 60.0, 80.0, 180.0, 110.0),
+                        OcrToken::new("Price", 380.0, 80.0, 500.0, 110.0),
+                        OcrToken::new("Burger", 60.0, 140.0, 200.0, 170.0),
+                        OcrToken::new("12.50", 380.0, 140.0, 500.0, 170.0),
+                        OcrToken::new("Fries", 60.0, 200.0, 180.0, 230.0),
+                        OcrToken::new("4.50", 380.0, 200.0, 500.0, 230.0),
+                        OcrToken::new("Drink", 60.0, 260.0, 180.0, 290.0),
+                        OcrToken::new("3.00", 380.0, 260.0, 500.0, 290.0),
+                    ])
+                }
+            }
+            fn extract_regions(
+                &self,
+                work_page: &PageImage,
+                _work_gray: &GrayImage,
+                ctx: &PipelineContext<'_>,
+                _layout_res: &PageLayoutResult,
+                _bordered_grids: &[DetectedGrid],
+                _use_native_layer: bool,
+                _allow_ocr: bool,
+                _orientation_probe: Option<&mut Option<i32>>,
+                diag: &mut PageDiagnostics,
+                _scratch: &mut BorderedScratch,
+            ) -> Result<(Vec<ExtractedTable>, bool, Option<i32>)> {
+                if self.extract_returns_backup && work_page.rotation_angle == 90 {
+                    let auto = ctx.auto_state.as_ref().unwrap();
+                    auto.set_test_state(
+                        Some(self.ru_cfg.clone()),
+                        Some("ru".to_owned()),
+                        true,
+                        false,
+                        0,
+                    );
+                    diag.ocr_invoked = true;
+                    diag.record_ocr_token_orientations(
+                        &(0..5)
+                            .map(|i| {
+                                let x = 40.0 + i as f32 * 40.0;
+                                OcrToken::new("Backup", x, 40.0, x + 20.0, 180.0)
+                            })
+                            .collect::<Vec<_>>(),
+                    );
+                    let tbl =
+                        ExtractedTable::new(1, 1, vec![vec!["ColA".to_owned(), "ColB".to_owned()]]);
+                    return Ok((vec![tbl], true, None));
+                }
+                Ok((Vec::new(), false, None))
+            }
+        }
+
+        // Case 2a: fb_sideways rolls back to 0° fallback and commits orig_auto ("en", !uncertain).
+        let auto_fb = Arc::new(AutoLangState::new());
+        let ctx_fb = make_cpu_ctx(&cfg, &acc_wrap, Some(Arc::clone(&auto_fb)), None);
+        let out_fb = process_page_with_ops(
+            PageImage::new(1, 0, make_non_blank_rgb(600, 800), PageSourceMode::Image),
+            &ctx_fb,
+            false,
+            &mut scratch,
+            &FbSidewaysOps {
+                en_cfg: en_cfg.clone(),
+                ru_cfg: ru_cfg.clone(),
+                orig_extracts_table: true,
+                orig_runs_ocr: true,
+                extract_returns_backup: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(out_fb.rotated_angle, None);
+        assert_eq!(out_fb.tables.len(), 1);
+        assert_eq!(auto_fb.detected_code().as_deref(), Some("en"));
+        assert!(!auto_fb.is_uncertain());
+
+        // Case 2b: Zero-table sideways 90° with vertical tokens while upright 0° cleanly skips OCR
+        //          must discard sideways tentative_auto and return rotated_angle == None.
+        let auto_zero = Arc::new(AutoLangState::new());
+        let ctx_zero = make_cpu_ctx(&cfg, &acc_wrap, Some(Arc::clone(&auto_zero)), None);
+        let out_zero = process_page_with_ops(
+            PageImage::new(1, 0, make_non_blank_rgb(600, 800), PageSourceMode::Image),
+            &ctx_zero,
+            false,
+            &mut scratch,
+            &FbSidewaysOps {
+                en_cfg: en_cfg.clone(),
+                ru_cfg: ru_cfg.clone(),
+                orig_extracts_table: false,
+                orig_runs_ocr: false,
+                extract_returns_backup: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(out_zero.rotated_angle, None);
+        assert!(out_zero.tables.is_empty());
+        assert!(!auto_zero.is_locked());
+        assert_eq!(auto_zero.detected_code(), None);
+        assert!(!auto_zero.is_uncertain());
+
+        // Case 2c: If sideways 90° extracted a table and upright 0° finds 0 tables, keep rotated backup.
+        let auto_bak = Arc::new(AutoLangState::new());
+        let ctx_bak = make_cpu_ctx(&cfg, &acc_wrap, Some(Arc::clone(&auto_bak)), None);
+        let out_bak = process_page_with_ops(
+            PageImage::new(1, 0, make_non_blank_rgb(600, 800), PageSourceMode::Image),
+            &ctx_bak,
+            false,
+            &mut scratch,
+            &FbSidewaysOps {
+                en_cfg,
+                ru_cfg,
+                orig_extracts_table: false,
+                orig_runs_ocr: true,
+                extract_returns_backup: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(out_bak.rotated_angle, Some(90));
+        assert_eq!(out_bak.tables.len(), 1);
+        assert_eq!(out_bak.tables[0].rows[0], vec!["ColA", "ColB"]);
     }
 
     #[test]
@@ -10043,8 +10452,7 @@ mod tests {
                         layout_labels: BTreeMap::from([("table".to_owned(), 1)]),
                         ocr_invoked: !used_native,
                         ocr_token_count: if used_native { 0 } else { 4 },
-                        zero_table_fallback: false,
-                        borderless_prose_rejected: 0,
+                        ..Default::default()
                     },
                 })
                 .unwrap();

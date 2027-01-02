@@ -2,6 +2,13 @@
 
 All notable changes to `pdf-to-csv-table-extractor` (`pdf_table_extractor` library and `pdf2csv-tables` CLI) are documented in this file.
 
+## [0.2.3] - 2027-01-02
+
+### Fixed
+- **Starved non-Latin `--lang auto` recovery (`ocr`):** Detect wide text crops (`aspect >= 3.0`) where `PP-OCRv6` produces empty or severely under-filled output (e.g. high-confidence 1–2 character Latin homoglyphs on wide Cyrillic, Arabic, Indic, or Korean lines), bypass Case A/B fast paths, rank starved crops first during candidate probing, and evaluate the `2.0x` alphanumeric recovery gate strictly over starved crops so numeric/English table cells do not block non-Latin script detection. Exempts only credible multi-character Japanese/Chinese crops and preserves 180° recovery on starved pages.
+- **Sideways 90°/270° orientation rollback (`pipeline`):** Track horizontal (`w >= 1.15 * h`) vs. vertical (`h >= 1.35 * w`) OCR token orientations in `PageDiagnostics` with zero extra inference overhead on valid rotations, rolling mistaken 90°/270° `doc_ori` turns back to upright `0°` when OCR tokens are predominantly vertical (`vert >= 4 && vert >= 2 * horiz + 2`) while isolating `AutoLangState` and keeping rotated tables as backup if upright yields nothing.
+- **Complex-script native PDF text extraction (`pdf_loader`):** Added complex-script-gated PDF text-object hint analysis (zero extra PDFium FFI calls on Latin/CJK pages) to suppress Chromium/Skia stacked combining-mark `/ActualText` duplicate ghosts, reconcile multi-glyph `/ActualText` continuation clusters via deferred x-bound expansion and generated-space suppression, attach floating combining marks before line-break checks, and keep tightly-kerned Arabic RTL glyphs joined.
+
 ## [0.2.2] - 2026-12-31
 
 ### Fixed
