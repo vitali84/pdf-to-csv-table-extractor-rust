@@ -10,7 +10,7 @@ Standalone Rust library (`pdf_table_extractor`) and single-binary CLI (`pdf2csv-
 
 Clean digital PDF pages read word coordinates directly from PDFium with zero ML overhead (up to 99 pages/s, 20 ms cold CLI runs, and 26%–55% lower peak RAM than Python). Scans, raster images, hybrid/stamped pages, borderless tables, and broken `/ToUnicode` font maps route through compact ONNX orientation (6.8 MB), visual layout detection (40.4 MB INT8 on CPU / 78.5 MB FP32 on GPU), pure-Rust grid extraction, and ROI-scoped RapidOCR across 51 languages and 4 RTL scripts. Matching tables merge across pages into one CSV; unrelated tables export separately.
 
-For Python workflows (`pandas` / `polars` DataFrames, `pip` / `uvx`), see the sibling Python package on [GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor), [PyPI](https://pypi.org/project/pdf-to-csv-table-extractor/), and [Read the Docs](https://pdf-to-csv-table-extactor.readthedocs.io/en/latest/). A browser frontend runs at [tablecsv.com](https://tablecsv.com), with technical notes at [tablecsv.com/blog](https://tablecsv.com/blog).
+For Python workflows (`pandas` / `polars` DataFrames, `pip` / `uvx`), see the sibling Python package on [GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor), [PyPI](https://pypi.org/project/pdf-to-csv-table-extractor/), and [Read the Docs](https://pdf-to-csv-table-extactor.readthedocs.io/en/latest/). A browser frontend runs at [tablecsv.com](https://tablecsv.com), with technical notes at [tablecsv.com/blog](https://tablecsv.com/blog). For full-document conversion (PDFs and scans to editable Word `.docx`, Searchable PDF, Markdown, or HTML5 using the same Rust OCR and table stack), see [ocrdocx.com](https://ocrdocx.com).
 
 <p align="center">
   <picture>

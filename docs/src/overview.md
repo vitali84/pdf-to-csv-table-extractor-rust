@@ -16,6 +16,8 @@ Compiles to one native executable with constant-RAM page streaming and no Python
   <a href="https://github.com/vitali84/pdf-to-csv-table-extactor">Python version</a>
   <span class="sep">·</span>
   <a href="https://tablecsv.com">tablecsv.com</a>
+  <span class="sep">·</span>
+  <a href="https://ocrdocx.com">ocrdocx.com (Word &amp; Searchable PDF)</a>
 </div>
 
 ## Pipeline architecture
